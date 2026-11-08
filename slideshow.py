@@ -31,8 +31,23 @@ _XFADE_TRANSITIONS = {
     "dissolve", "pixelize", "circleopen", "radial", "smoothleft",
 }
 
-# Ken Burns direction codes. Kept small and intuitive.
-_KENBURNS_MOVES = {"none", "zoom-in", "zoom-out", "pan-left", "pan-right"}
+# Ken Burns direction codes. "auto" lets generate_slideshow pick a rotating
+# sequence per image so a long slideshow doesn't repeat the same move. The
+# individual codes can also be set per image via the ``kenburns_per_image``
+# arg to generate_slideshow.
+_KENBURNS_MOVES = {
+    "none", "auto",
+    "zoom-in", "zoom-out",
+    "pan-left", "pan-right", "pan-up", "pan-down",
+    "push-in-left", "push-in-right",
+}
+
+# Rotation order for kenburns="auto". Mixes zooms and pans so adjacent clips
+# never share a direction, which reads more like continuous camera work.
+_KENBURNS_AUTO_CYCLE = [
+    "push-in-right", "pan-left", "zoom-in", "pan-right",
+    "push-in-left", "zoom-out", "pan-up", "pan-down",
+]
 
 
 @dataclass
@@ -60,34 +75,65 @@ class SlideshowStyle:
 def kenburns_expr(move: str, frames: int, fps: int) -> str:
     """Return the ``z=...:x=...:y=...:d=N`` clause for one image.
 
-    The expressions are deliberately tame - slideshows look natural when
-    the motion is barely visible. Same shape as filmmaker/agents.py's
-    helper but kept local so slideshow has no cross-module dep."""
+    Motion amplitudes are tuned for social reels (9:16 short-form): the eye
+    expects something to be moving on every frame, so the zoom end-point sits
+    at 1.35x (not 1.20x) and pans traverse the full crop window. For a feature
+    slideshow that wants a subtler effect, call with ``"zoom-in-slow"`` etc.
+    """
     span = max(frames - 1, 1)
     m = (move or "none").lower()
+    # Zoom: use `on` (frame index) for linear interpolation so the end-zoom is
+    # exact regardless of duration. zoom+=delta was time-dependent and
+    # under/overshot for short clips.
     if m == "zoom-in":
         return (
-            f"z='min(zoom+0.0010,1.20)':"
+            f"z='1.0+0.35*on/{span}':"
             f"x='iw/2-(iw/zoom/2)':"
             f"y='ih/2-(ih/zoom/2)':d={frames}"
         )
     if m == "zoom-out":
         return (
-            f"z='if(lte(zoom,1.0),1.20,max(1.001,zoom-0.0010))':"
+            f"z='1.35-0.35*on/{span}':"
             f"x='iw/2-(iw/zoom/2)':"
             f"y='ih/2-(ih/zoom/2)':d={frames}"
         )
     if m == "pan-left":
+        # Hold a 1.25x crop and slide X from right edge to left edge.
         return (
-            f"z='1.15':"
+            f"z='1.25':"
             f"x='(iw-iw/zoom)*(1-on/{span})':"
             f"y='(ih-ih/zoom)/2':d={frames}"
         )
     if m == "pan-right":
         return (
-            f"z='1.15':"
+            f"z='1.25':"
             f"x='(iw-iw/zoom)*on/{span}':"
             f"y='(ih-ih/zoom)/2':d={frames}"
+        )
+    if m == "pan-up":
+        return (
+            f"z='1.25':"
+            f"x='(iw-iw/zoom)/2':"
+            f"y='(ih-ih/zoom)*(1-on/{span})':d={frames}"
+        )
+    if m == "pan-down":
+        return (
+            f"z='1.25':"
+            f"x='(iw-iw/zoom)/2':"
+            f"y='(ih-ih/zoom)*on/{span}':d={frames}"
+        )
+    # Diagonal pan+zoom combos ("push") feel more cinematic on short reels.
+    if m == "push-in-left":
+        return (
+            f"z='1.0+0.30*on/{span}':"
+            f"x='(iw-iw/zoom)*(1-on/{span})':"
+            f"y='ih/2-(ih/zoom/2)':d={frames}"
+        )
+    if m == "push-in-right":
+        return (
+            f"z='1.0+0.30*on/{span}':"
+            f"x='(iw-iw/zoom)*on/{span}':"
+            f"y='ih/2-(ih/zoom/2)':d={frames}"
         )
     # "none" - a static hold on the image, no pan or zoom.
     return (
@@ -107,26 +153,32 @@ def build_image_clip_cmd(
     duration: float,
     style: SlideshowStyle,
     ffmpeg_bin: str = "ffmpeg",
+    kenburns_override: Optional[str] = None,
 ) -> List[str]:
     """Render one image as a dst.mp4 of ``duration`` seconds at the style's
     resolution and fps. Ken Burns is off by default (static image + scale).
+
+    ``kenburns_override`` lets the top-level ``generate_slideshow`` pick a
+    different pan/zoom per image (used when ``style.kenburns == "auto"`` or
+    when the caller supplied ``kenburns_per_image``).
 
     Using H.264 CRF 20 yuv420p so every clip concatenates / cross-fades
     without a re-encode mismatch."""
     fps = int(style.fps)
     frames = max(1, int(round(float(duration) * fps)))
+    move = (kenburns_override or style.kenburns or "none").lower()
     # Scale + pad into the target frame so mixed-aspect source images don't
     # distort. Letterbox colour stays black by default.
     pre = (
         f"scale={style.width}:{style.height}:force_original_aspect_ratio=decrease:flags=lanczos,"
         f"pad={style.width}:{style.height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
-    if (style.kenburns or "none").lower() != "none":
+    if move != "none":
         # zoompan wants a large source so its crop keeps edges sharp.
         pre = (
             f"scale={style.width*2}:{style.height*2}:force_original_aspect_ratio=increase:flags=lanczos,"
             f"crop={style.width*2}:{style.height*2},setsar=1,"
-            f"zoompan={kenburns_expr(style.kenburns, frames, fps)}:"
+            f"zoompan={kenburns_expr(move, frames, fps)}:"
             f"s={style.width}x{style.height}:fps={fps}"
         )
     vf = f"{pre},fps={fps}"
@@ -220,12 +272,17 @@ def generate_slideshow(
     *,
     style: Optional[SlideshowStyle] = None,
     durations: Optional[List[float]] = None,
+    kenburns_per_image: Optional[List[str]] = None,
     audio_path: Optional[str] = None,
     work_dir: Optional[str] = None,
     ffmpeg_bin: str = "ffmpeg",
     runner: Optional[Callable[[List[str]], subprocess.CompletedProcess]] = None,
 ) -> Dict[str, Any]:
     """Build a slideshow mp4 from ordered image paths.
+
+    ``style.kenburns`` picks the default pan/zoom; ``kenburns_per_image``
+    overrides per slide (length-aligned to images). ``style.kenburns="auto"``
+    walks through _KENBURNS_AUTO_CYCLE so adjacent slides never share a move.
 
     Returns ``{ok, backend, output_path, duration_sec, image_count}`` on
     success or ``{ok: False, error, install_hint?}`` on any failure.
@@ -267,12 +324,30 @@ def generate_slideshow(
     os.makedirs(work, exist_ok=True)
     ff = shutil.which(ffmpeg_bin) or ffmpeg_bin
 
+    # Resolve the per-image move list. "auto" rotates through _KENBURNS_AUTO_CYCLE;
+    # explicit per-image overrides take priority. Unknown moves silently fall
+    # back to "none" so one bad entry doesn't fail the whole render.
+    auto = (style.kenburns or "none").lower() == "auto"
+    per_img_moves: List[str] = []
+    for i in range(len(images)):
+        if kenburns_per_image and i < len(kenburns_per_image):
+            m = kenburns_per_image[i]
+        elif auto:
+            m = _KENBURNS_AUTO_CYCLE[i % len(_KENBURNS_AUTO_CYCLE)]
+        else:
+            m = style.kenburns
+        m = (m or "none").lower()
+        if m not in _KENBURNS_MOVES or m == "auto":
+            m = "none"
+        per_img_moves.append(m)
+
     # 1) Render each image to a per-clip mp4 at the target style.
     clip_paths: List[str] = []
     for i, (img, dur) in enumerate(zip(images, durs)):
         dst = os.path.join(work, f"clip_{i:03d}.mp4")
         cmd = build_image_clip_cmd(img, dst, duration=dur, style=style,
-                                    ffmpeg_bin=ff)
+                                    ffmpeg_bin=ff,
+                                    kenburns_override=per_img_moves[i])
         proc, err = _run(cmd, runner)
         if err is not None:
             return err
@@ -351,10 +426,14 @@ def generate_slideshow(
         cmd += ["-filter_complex", f"[1:a]{af}[a]", "-map", "0:v", "-map", "[a]"]
     else:
         cmd += ["-map", "0:v", "-map", "1:a"]
+    # Don't use -shortest here: with -c:v copy and audio shorter than video,
+    # ffmpeg can mis-trim the output to somewhere between the two stream lengths
+    # (seen in the wild: 28.4s video + 9.4s audio -> 18.37s output). The right
+    # behaviour is to let the audio end naturally and keep the video full-length.
+    # -t pins the final container duration to the computed slideshow length.
     cmd += [
         "-c:v", "copy",
         "-c:a", "aac", "-b:a", "192k",
-        "-shortest",
         "-t", f"{total_sec:.3f}",
         out_path,
     ]

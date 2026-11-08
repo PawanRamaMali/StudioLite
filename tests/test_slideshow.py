@@ -32,10 +32,15 @@ def _touch(path, size=1024):
 
 
 @pytest.mark.parametrize("move, marker", [
-    ("zoom-in",  "z='min(zoom+0.0010,1.20)'"),
-    ("zoom-out", "z='if(lte(zoom,1.0),1.20"),
+    # zoom-in now interpolates linearly with on/span so end-zoom is reached exactly
+    ("zoom-in",  "z='1.0+0.35*on/"),
+    ("zoom-out", "z='1.35-0.35*on/"),
     ("pan-left", "x='(iw-iw/zoom)*(1-on/"),
     ("pan-right", "x='(iw-iw/zoom)*on/"),
+    ("pan-up",   "y='(ih-ih/zoom)*(1-on/"),
+    ("pan-down", "y='(ih-ih/zoom)*on/"),
+    ("push-in-left",  "x='(iw-iw/zoom)*(1-on/"),
+    ("push-in-right", "x='(iw-iw/zoom)*on/"),
     ("none",     "z='1.0'"),
 ])
 def test_kenburns_expr_variants(move, marker):
@@ -316,9 +321,12 @@ def test_generate_slideshow_with_audio_mux(tmp_path):
     assert r["ok"], r
     assert r.get("has_audio") is True
     # The last ffmpeg invocation should be the audio mux, with a shortest
-    # flag and the audio file as a second -i.
+    # Audio mux: second -i points at the audio file, output is AAC, and the
+    # final duration is pinned by -t (no -shortest - it would truncate when
+    # audio is shorter than video; see the comment in slideshow.py).
     last = calls[-1]
-    assert "-shortest" in last
+    assert "-shortest" not in last
+    assert "-t" in last
     assert "-c:a" in last and last[last.index("-c:a") + 1] == "aac"
     assert str(audio) in last
 

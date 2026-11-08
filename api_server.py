@@ -682,7 +682,13 @@ class SlideshowRequest(BaseModel):
     fps: int = Field(default=30, ge=1, le=120)
     transition: str = Field(default="fade")  # or 'none' to disable
     transition_duration: float = Field(default=0.5, ge=0.0, le=10.0)
-    kenburns: str = Field(default="none")    # none|zoom-in|zoom-out|pan-left|pan-right
+    # none | auto | zoom-in | zoom-out | pan-left | pan-right | pan-up | pan-down
+    # | push-in-left | push-in-right. "auto" rotates per slide so adjacent
+    # clips never share a move.
+    kenburns: str = Field(default="none")
+    # Per-image overrides (same codes as `kenburns`); None falls back to the
+    # style default or the auto rotation. Mix and match for finer control.
+    kenburns_per_image: Optional[List[str]] = None
     audio_path: Optional[str] = None
     audio_volume: float = Field(default=1.0, ge=0.0, le=2.0)
 
@@ -994,6 +1000,18 @@ def _run_story(job_id: str, req: StoryRequest):
 
         num_scenes_final = len(beat_stubs) if beat_stubs else req.num_scenes
 
+        visual_identity = ""
+        scene_list: list[dict] = []
+
+        # Short-circuit: when the storyboard provides scenes, skip the LLM.
+        # The StoryRequest contract says scenes replace generation entirely;
+        # calling the LLM anyway and then overwriting is wasted work that also
+        # hard-fails the job if no LLM backend is available.
+        if _use_user_scenes:
+            scene_list = [s.model_dump() for s in req.scenes]
+            visual_identity = req.visual_anchor or ""
+            _update_job(job_id, progress=15, message=f"Script ready: {len(scene_list)} user-defined scenes")
+
         prompt = f"""You are a professional cinematographer. Write a {num_scenes_final}-scene shot list for this film:
 
 STORY: {req.concept}
@@ -1017,100 +1035,91 @@ Return ONLY valid JSON (close all brackets):
   ]
 }}"""
 
-        try:
-            from reelforge import load_config
-            cfg = load_config()
-            backend = cfg.get("llm_backend", "ollama")
-            select_backend(backend)
-            if backend == "ollama":
-                select_model(cfg.get("ollama_model") or "llama3.2:3b")
-            else:
-                gguf = cfg.get("gguf_model", "")
-                if gguf:
-                    select_model(gguf)
-        except Exception:
-            pass
+        if not _use_user_scenes:
+            try:
+                from reelforge import load_config
+                cfg = load_config()
+                backend = cfg.get("llm_backend", "ollama")
+                select_backend(backend)
+                if backend == "ollama":
+                    select_model(cfg.get("ollama_model") or "llama3.2:3b")
+                else:
+                    gguf = cfg.get("gguf_model", "")
+                    if gguf:
+                        select_model(gguf)
+            except Exception:
+                pass
 
-        response = generate_text(prompt)
-        response = response.replace("```json", "").replace("```", "").strip()
+            response = generate_text(prompt)
+            response = response.replace("```json", "").replace("```", "").strip()
 
-        # Parse response
-        parsed = None
-        try:
-            parsed = json.loads(response)
-        except json.JSONDecodeError:
-            match = re.search(r'\{.*\}', response, re.DOTALL)
-            if match:
-                try:
-                    parsed = json.loads(match.group())
-                except json.JSONDecodeError:
-                    pass
+            # Parse response
+            parsed = None
+            try:
+                parsed = json.loads(response)
+            except json.JSONDecodeError:
+                match = re.search(r'\{.*\}', response, re.DOTALL)
+                if match:
+                    try:
+                        parsed = json.loads(match.group())
+                    except json.JSONDecodeError:
+                        pass
 
-        visual_identity = ""
-        scene_list = []
+            if isinstance(parsed, dict):
+                visual_identity = parsed.get("visual_identity", "")
+                scene_list = parsed.get("scenes", [])
+            elif isinstance(parsed, list):
+                scene_list = parsed
 
-        if isinstance(parsed, dict):
-            visual_identity = parsed.get("visual_identity", "")
-            scene_list = parsed.get("scenes", [])
-        elif isinstance(parsed, list):
-            scene_list = parsed
+            if not scene_list:
+                # Try array with closing bracket
+                match = re.search(r'\[.*\]', response, re.DOTALL)
+                if match:
+                    try:
+                        scene_list = json.loads(match.group())
+                    except json.JSONDecodeError:
+                        pass
 
-        if not scene_list:
-            # Try array with closing bracket
-            match = re.search(r'\[.*\]', response, re.DOTALL)
-            if match:
-                try:
-                    scene_list = json.loads(match.group())
-                except json.JSONDecodeError:
-                    pass
+            if not scene_list:
+                # Fix incomplete JSON (missing closing bracket)
+                match = re.search(r'\[', response)
+                if match:
+                    arr_text = response[match.start():]
+                    if not arr_text.rstrip().endswith(']'):
+                        last_brace = arr_text.rfind('}')
+                        if last_brace > 0:
+                            arr_text = arr_text[:last_brace + 1] + ']'
+                    try:
+                        scene_list = json.loads(arr_text)
+                    except json.JSONDecodeError:
+                        pass
 
-        if not scene_list:
-            # Fix incomplete JSON (missing closing bracket)
-            match = re.search(r'\[', response)
-            if match:
-                arr_text = response[match.start():]
-                if not arr_text.rstrip().endswith(']'):
-                    last_brace = arr_text.rfind('}')
-                    if last_brace > 0:
-                        arr_text = arr_text[:last_brace + 1] + ']'
-                try:
-                    scene_list = json.loads(arr_text)
-                except json.JSONDecodeError:
-                    pass
+            if not scene_list:
+                # Extract individual objects
+                obj_matches = re.findall(r'\{[^{}]*\}', response)
+                for obj_str in obj_matches:
+                    try:
+                        obj = json.loads(obj_str)
+                        if "title" in obj or "visual" in obj:
+                            scene_list.append(obj)
+                    except json.JSONDecodeError:
+                        pass
 
-        if not scene_list:
-            # Extract individual objects
-            obj_matches = re.findall(r'\{[^{}]*\}', response)
-            for obj_str in obj_matches:
-                try:
-                    obj = json.loads(obj_str)
-                    if "title" in obj or "visual" in obj:
-                        scene_list.append(obj)
-                except json.JSONDecodeError:
-                    pass
+            # Normalize fields (visual might be array)
+            for s in scene_list:
+                if isinstance(s.get("visual"), list):
+                    s["visual"] = ", ".join(str(v) for v in s["visual"])
+                if isinstance(s.get("narration"), list):
+                    s["narration"] = " ".join(str(n) for n in s["narration"])
 
-        # Normalize fields (visual might be array)
-        for s in scene_list:
-            if isinstance(s.get("visual"), list):
-                s["visual"] = ", ".join(str(v) for v in s["visual"])
-            if isinstance(s.get("narration"), list):
-                s["narration"] = " ".join(str(n) for n in s["narration"])
+            if not scene_list:
+                _update_job(job_id, status="failed",
+                    error="Script generation failed: LLM returned no usable scenes. Please provide scenes manually in the storyboard editor.",
+                    message="Script generation failed - no scenes returned from LLM.")
+                return
 
-        if not scene_list:
-            _update_job(job_id, status="failed",
-                error="Script generation failed: LLM returned no usable scenes. Please provide scenes manually in the storyboard editor.",
-                message="Script generation failed - no scenes returned from LLM.")
-            return
-
-        scene_list = scene_list[: req.num_scenes]
-
-        # Override with user-provided scenes (from the storyboard editor)
-        # These have user-edited titles, prompts, narrations, and DURATIONS
-        if _use_user_scenes:
-            scene_list = [s.model_dump() for s in req.scenes]
-            visual_identity = req.visual_anchor or visual_identity or ""
-
-        _update_job(job_id, progress=15, message=f"Script ready: {len(scene_list)} scenes")
+            scene_list = scene_list[: req.num_scenes]
+            _update_job(job_id, progress=15, message=f"Script ready: {len(scene_list)} scenes")
 
         # Step 2 -- Generate narration audio per scene (if enabled)
         narration_paths = []
@@ -2814,6 +2823,7 @@ def _run_slideshow(job_id: str, req: "SlideshowRequest"):
             list(req.images), out_path,
             style=style,
             durations=req.durations,
+            kenburns_per_image=req.kenburns_per_image,
             audio_path=req.audio_path,
             work_dir=work_dir,
         )

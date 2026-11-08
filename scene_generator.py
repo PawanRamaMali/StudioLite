@@ -413,36 +413,60 @@ def _load_ltx23_gguf(progress_callback: Optional[Callable] = None):
     if progress_callback:
         progress_callback(10, 100, "Loading LTX-2.3 distilled (GGUF Q3)...")
 
-    # LTX pipeline classes - names differ across diffusers versions.
-    # Try newest first, fall back to older names.
+    # LTX-2.3 uses the LTX-2 architecture (audio+video cross-attn, learnable
+    # registers): AdaLN produces 9x the inner_dim (not 6x like LTX-2.1), so the
+    # correct class is LTX2VideoTransformer3DModel, not LTXVideoTransformer3DModel.
+    # Picking the wrong class fails loading with:
+    #   time_embed.linear.bias expected [24576], got [36864]   (36864 = 4096*9)
+    # Fall back to LTX-2.1 only if LTX-2 isn't present (older diffusers).
     PipeCls = None
     TfmCls = None
     try:
-        from diffusers import LTXImageToVideoPipeline, LTXVideoTransformer3DModel
-        PipeCls = LTXImageToVideoPipeline
-        TfmCls = LTXVideoTransformer3DModel
+        from diffusers import LTX2ImageToVideoPipeline, LTX2VideoTransformer3DModel
+        PipeCls = LTX2ImageToVideoPipeline
+        TfmCls = LTX2VideoTransformer3DModel
     except ImportError:
         try:
-            from diffusers import LTXPipeline, LTXVideoTransformer3DModel
-            PipeCls = LTXPipeline
-            TfmCls = LTXVideoTransformer3DModel
+            from diffusers import LTX2Pipeline, LTX2VideoTransformer3DModel
+            PipeCls = LTX2Pipeline
+            TfmCls = LTX2VideoTransformer3DModel
         except ImportError:
-            raise RuntimeError(
-                "LTX-2.3 requires diffusers with LTXImageToVideoPipeline. "
-                "Update diffusers: pip install -U git+https://github.com/huggingface/diffusers.git"
-            )
+            try:
+                from diffusers import LTXImageToVideoPipeline, LTXVideoTransformer3DModel
+                PipeCls = LTXImageToVideoPipeline
+                TfmCls = LTXVideoTransformer3DModel
+            except ImportError:
+                raise RuntimeError(
+                    "LTX-2.3 requires diffusers 0.39+ with LTX2ImageToVideoPipeline. "
+                    "Update diffusers: pip install -U git+https://github.com/huggingface/diffusers.git"
+                )
     from diffusers import GGUFQuantizationConfig
 
     if progress_callback:
         progress_callback(14, 100, "Loading GGUF transformer (Q3, 14GB)...")
 
     gguf_config = GGUFQuantizationConfig(compute_dtype=torch.bfloat16)
+    # Prefer the local transformer/config.json (the LTX-2 class definition that
+    # matches this GGUF's 9x-adaln shape); fall back to the hub config only if
+    # the local file is missing.
+    local_tfm_dir = os.path.join(LTX23_BASE, "transformer")
+    cfg_kw = (
+        {"config": local_tfm_dir}
+        if os.path.isfile(os.path.join(local_tfm_dir, "config.json"))
+        else {"config": LTX23_CONFIG_REPO, "subfolder": "transformer"}
+    )
+    # Known limitation on 12GB VRAM: diffusers 0.39.0 leaves some LTX-2
+    # submodules on the `meta` device when loading GGUF via from_single_file,
+    # and enable_model_cpu_offload() then fails with "Cannot copy out of meta
+    # tensor". The forced-full-init workaround (low_cpu_mem_usage=False)
+    # segfaults because the 14.7GB GGUF cannot be dequantized at once on
+    # this card. Until diffusers ships a fix (see transformer_ltx2.py in-repo
+    # tracking), use a bigger GPU or stick to the slideshow path.
     transformer = TfmCls.from_single_file(
         LTX23_GGUF,
         quantization_config=gguf_config,
-        config=LTX23_CONFIG_REPO,
-        subfolder="transformer",
         torch_dtype=torch.bfloat16,
+        **cfg_kw,
     )
 
     if progress_callback:

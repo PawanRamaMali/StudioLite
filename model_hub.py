@@ -173,6 +173,56 @@ MODEL_REGISTRY = {
         "built_in": False,
         "install_note": "pip install mochi-preview",
     },
+    # ---- Neural 3D Render pipeline weights ----
+    # Used by imagegen._load_sdxl_cn_img2img and _load_animatediff_sdxl_cn.
+    # These are adapters that sit on top of the already-loaded SDXL base,
+    # so they don't define a full "engine" — the `type: adapter` field is
+    # how the UI filters them out of engine pickers.
+    "sdxl_cn_depth": {
+        "name": "SDXL ControlNet Depth",
+        "engine": "sdxl_controlnet",
+        "model": "depth",
+        "type": "adapter",
+        "vram_min": 10,
+        "vram_recommended": 12,
+        "speed": "fast",
+        "quality": "good",
+        "description": "Depth-conditioned SDXL for Neural 3D Render (anchors geometry).",
+        "hf_id": "diffusers/controlnet-depth-sdxl-1.0",
+        "modes": ["adapter"],
+        "max_frames": 0,
+        "built_in": False,
+    },
+    "sdxl_cn_canny": {
+        "name": "SDXL ControlNet Canny",
+        "engine": "sdxl_controlnet",
+        "model": "canny",
+        "type": "adapter",
+        "vram_min": 10,
+        "vram_recommended": 12,
+        "speed": "fast",
+        "quality": "good",
+        "description": "Edge-conditioned SDXL for Neural 3D Render (preserves silhouettes).",
+        "hf_id": "diffusers/controlnet-canny-sdxl-1.0",
+        "modes": ["adapter"],
+        "max_frames": 0,
+        "built_in": False,
+    },
+    "animatediff_sdxl": {
+        "name": "AnimateDiff Motion Adapter (SDXL)",
+        "engine": "animatediff_sdxl",
+        "model": "beta",
+        "type": "adapter",
+        "vram_min": 10,
+        "vram_recommended": 12,
+        "speed": "medium",
+        "quality": "good",
+        "description": "Temporal motion module for Neural 3D Render refinement.",
+        "hf_id": "guoyww/animatediff-motion-adapter-sdxl-beta",
+        "modes": ["adapter"],
+        "max_frames": 16,
+        "built_in": False,
+    },
 }
 
 

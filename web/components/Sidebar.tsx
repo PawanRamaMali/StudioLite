@@ -8,7 +8,7 @@ import {
   Film, LayoutList, Library, Server, Gauge, Mic, Captions, ImagePlus,
   Images, Clapperboard, VolumeX, SlidersHorizontal, Music2, Grid3x3, Search,
   Camera, Monitor, Layers, Palette, Info, Smartphone,
-  UserCircle2, Waves, MousePointer2,
+  UserCircle2, Waves, MousePointer2, Boxes,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { getSystemStatus, type SystemStatus } from "@/lib/api";
@@ -25,6 +25,8 @@ interface SidebarProps {
 const NAV_ITEMS: { id: string; label: string; icon: typeof Video; group: string; gpuRequired?: boolean }[] = [
   { id: "home", label: "Home", icon: Home, group: "Start" },
   { id: "film-studio", label: "Film Studio", icon: Film, group: "Create" },
+  { id: "scene-builder", label: "Scene Builder (3D)", icon: Boxes, group: "Create", gpuRequired: true },
+  { id: "latest-reel", label: "Latest Reel", icon: Film, group: "Create" },
   { id: "generate", label: "Video Generator", icon: Video, group: "Create", gpuRequired: true },
   { id: "story", label: "Story Mode", icon: BookOpen, group: "Create", gpuRequired: true },
   { id: "images", label: "Images Studio", icon: ImageIcon, group: "Create" },

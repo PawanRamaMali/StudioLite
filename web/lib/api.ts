@@ -1822,3 +1822,118 @@ export const deleteCharacter = (name: string) =>
     `/api/v1/characters/${encodeURIComponent(name)}`,
     { method: "DELETE" },
   );
+
+// -----------------------------------------------------------------------------
+// Scene Builder (Neural 3D Render)
+// -----------------------------------------------------------------------------
+
+export interface SceneTemplate {
+  id: string;
+  description: string;
+}
+
+export interface CameraKeyframe {
+  t: number;
+  loc: [number, number, number];
+  target: [number, number, number];
+  fov: number;
+  focus_distance?: number;
+}
+
+export interface ObjectKeyframe {
+  t: number;
+  loc: [number, number, number];
+  rot_euler: [number, number, number];
+  scale: [number, number, number];
+}
+
+export interface SceneObjectSpec {
+  name: string;
+  template: string;
+  material: string;
+  keyframes: ObjectKeyframe[];
+  asset_path?: string | null;
+}
+
+export interface LightSpec {
+  kind: string;
+  loc: [number, number, number];
+  rot_euler: [number, number, number];
+  energy: number;
+  color: [number, number, number];
+  size: number;
+}
+
+export interface SceneSpec {
+  duration: number;
+  fps: number;
+  resolution: [number, number];
+  camera_track: CameraKeyframe[];
+  objects: SceneObjectSpec[];
+  lights: LightSpec[];
+  hdri: string | null;
+  world_color: [number, number, number];
+  cycles_samples: number;
+  engine: string;
+  denoiser: string;
+}
+
+export interface SceneRenderRequest {
+  scene_spec?: SceneSpec | null;
+  template?: string | null;
+  template_overrides?: Record<string, unknown>;
+  prompt: string;
+  negative_prompt?: string;
+  style_ref_path?: string | null;
+  refine_strength?: number;
+  seed?: number | null;
+  steps?: number;
+  guidance_scale?: number;
+  cn_depth_scale?: number;
+  cn_canny_scale?: number;
+  temporal_mode?: "per_frame" | "animatediff";
+  chunk_size?: number;
+  chunk_overlap?: number;
+}
+
+export const listSceneTemplates = () =>
+  apiFetch<{ templates: SceneTemplate[] }>("/api/v1/scene/templates");
+
+export const previewScene = (req: SceneRenderRequest) =>
+  apiFetch<{ scene_spec: SceneSpec; num_frames: number }>(
+    "/api/v1/scene/preview",
+    { method: "POST", body: JSON.stringify(req) },
+  );
+
+export const renderScene = (req: SceneRenderRequest) =>
+  apiFetch<{ job_id: string }>(
+    "/api/v1/scene/render",
+    { method: "POST", body: JSON.stringify(req) },
+  );
+
+export interface StoryboardScene {
+  template: string;
+  template_overrides?: Record<string, unknown>;
+  prompt: string;
+  negative_prompt?: string | null;
+}
+
+export interface StoryboardRequest {
+  scenes: StoryboardScene[];
+  refine_strength?: number;
+  seed?: number | null;
+  steps?: number;
+  guidance_scale?: number;
+  cn_depth_scale?: number;
+  cn_canny_scale?: number;
+  temporal_mode?: "per_frame" | "animatediff";
+  chunk_size?: number;
+  chunk_overlap?: number;
+  shared_negative_prompt?: string;
+}
+
+export const renderStoryboard = (req: StoryboardRequest) =>
+  apiFetch<{ job_id: string }>(
+    "/api/v1/scene/storyboard",
+    { method: "POST", body: JSON.stringify(req) },
+  );

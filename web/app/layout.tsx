@@ -22,7 +22,11 @@ export default async function RootLayout({
   const apiToken = process.env.STUDIOLITE_API_TOKEN || "";
   return (
     <html lang="en" className={`${geistSans.variable} ${geistMono.variable} h-full antialiased dark`}>
-      <head>{apiToken && <meta name={TOKEN_META_NAME} content={apiToken} />}</head>
+      {apiToken ? (
+        <head>
+          <meta name={TOKEN_META_NAME} content={apiToken} />
+        </head>
+      ) : null}
       <body className="min-h-full bg-[#09090b] text-[#fafafa]">{children}</body>
     </html>
   );

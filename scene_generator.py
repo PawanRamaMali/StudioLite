@@ -61,6 +61,10 @@ ENGINE_MAX_FRAMES = {
     "hunyuan15_i2v_gguf": 65,     # 65 / 16 fps = 4.06s per clip
     "ltx23_distilled_gguf": 121,  # 121 / 24 fps = 5.04s per clip
     "vace_1.3b": 81,              # 81 / 16 fps = 5.06s per clip
+    # Neural 3D Render: no architectural frame cap — the Blender render step
+    # produces the whole sequence in one pass; chunking happens in the SDXL
+    # refine step inside imagegen.neural_refine_chunk.
+    "blender_neural": 999,
 }
 
 ENGINE_NATIVE_FPS = {
@@ -68,6 +72,7 @@ ENGINE_NATIVE_FPS = {
     "hunyuan15_i2v_gguf": 16,
     "ltx23_distilled_gguf": 24,
     "vace_1.3b": 16,
+    "blender_neural": 16,  # scene spec can override
 }
 
 
@@ -158,7 +163,32 @@ ENGINES = {
     "ltx23_distilled_gguf": "LTX-2.3 distilled (draft)",
     "vace_1.3b": "Wan VACE 1.3B (fallback)",
     "t2v_1.3b": "Wan T2V 1.3B (last resort)",
+    "blender_neural": "Blender 3D + Neural Refine (deterministic motion)",
 }
+
+
+def blender_neural_available() -> bool:
+    """True when both bpy (or a Blender exe) and SDXL base are reachable.
+    We don't require ControlNet weights up front — they download lazily on
+    first render."""
+    # Scene Builder renders without a GPU for the Blender pass, so no CUDA
+    # check here; imagegen's SDXL refine step will fail clearly if CUDA is
+    # missing and the user tries to run a refine.
+    import shutil as _sh
+    has_blender = (
+        _sh.which("blender") is not None
+        or bool(os.environ.get("BLENDER_EXE"))
+        or _has_bpy_module()
+    )
+    return has_blender
+
+
+def _has_bpy_module() -> bool:
+    try:
+        import importlib.util
+        return importlib.util.find_spec("bpy") is not None
+    except Exception:
+        return False
 
 
 def list_available_engines() -> list:
@@ -175,6 +205,7 @@ def list_available_engines() -> list:
         ("ltx23_distilled_gguf", has_cuda and ltx23_available()),
         ("vace_1.3b", has_cuda and vace_available()),
         ("t2v_1.3b", has_cuda),
+        ("blender_neural", blender_neural_available()),
     ]
     return [{"id": eid, "name": ENGINES[eid], "available": avail} for eid, avail in checks]
 

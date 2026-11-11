@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import Sidebar from "@/components/Sidebar";
 import HomePanel from "@/components/panels/HomePanel";
 import FilmStudioPanel from "@/components/panels/FilmStudioPanel";
+import SceneBuilderPanel from "@/components/panels/SceneBuilderPanel";
+import LatestReelPanel from "@/components/panels/LatestReelPanel";
 import LibraryPanel from "@/components/panels/LibraryPanel";
 import GeneratePanel from "@/components/panels/GeneratePanel";
 import StoryPanel from "@/components/panels/StoryPanel";
@@ -42,8 +44,14 @@ import SettingsPanel from "@/components/panels/SettingsPanel";
 import BackendsPanel from "@/components/panels/BackendsPanel";
 import QualityPanel from "@/components/panels/QualityPanel";
 import LipsyncComparePanel from "@/components/panels/LipsyncComparePanel";
+import Topbar from "@/components/Topbar";
 
 const FIRST_VISIT_KEY = "studiolite:seen-home";
+
+// Tabs that render as full-bleed workspaces (own padding, own scroll, often
+// a canvas or multi-pane layout). Legacy panels stay inside the clamped
+// p-6 / max-w-7xl frame.
+const FULL_BLEED_TABS = new Set<string>(["scene-builder"]);
 
 export default function Home() {
   // Default to "home" on first visit ever; otherwise last-picked tab or generate.
@@ -88,6 +96,8 @@ export default function Home() {
     switch (activeTab) {
       case "home":              return <HomePanel onNavigate={setActiveTab} />;
       case "film-studio":       return <FilmStudioPanel />;
+      case "scene-builder":     return <SceneBuilderPanel />;
+      case "latest-reel":       return <LatestReelPanel />;
       case "generate":          return <GeneratePanel />;
       case "story":             return <StoryPanel />;
       case "images":            return <ImagesPanel />;
@@ -138,10 +148,22 @@ export default function Home() {
         isOpen={sidebarOpen}
         onToggle={() => setSidebarOpen(!sidebarOpen)}
       />
-      <main className={`flex-1 overflow-y-auto transition-all duration-300 ${sidebarOpen ? "ml-64" : "ml-16"}`}>
-        <div className="p-6 max-w-7xl mx-auto">
-          {ready && activePanel}
-        </div>
+      <main className={`flex-1 overflow-hidden transition-all duration-300 ${sidebarOpen ? "ml-64" : "ml-16"} flex flex-col`}>
+        <Topbar activeTab={activeTab} onTabChange={setActiveTab} />
+        {/* Workspace panels (scene-builder, timeline, film-studio) get the
+            full main area; legacy panels still render inside the clamped
+            p-6 / max-w-7xl frame they were designed for. */}
+        {FULL_BLEED_TABS.has(activeTab) ? (
+          <div className="flex-1 min-h-0 overflow-hidden">
+            {ready && activePanel}
+          </div>
+        ) : (
+          <div className="flex-1 overflow-y-auto">
+            <div className="p-6 max-w-7xl mx-auto">
+              {ready && activePanel}
+            </div>
+          </div>
+        )}
       </main>
     </div>
   );

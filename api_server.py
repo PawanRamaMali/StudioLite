@@ -672,6 +672,58 @@ class CollageRequest(BaseModel):
     crf: int = Field(default=20, ge=0, le=51)
 
 
+class SceneRenderRequest(BaseModel):
+    """Neural 3D Render: Blender scene -> SDXL+ControlNet refine -> mp4.
+
+    ``scene_spec`` is the declarative JSON blob defined by
+    ``blender_renderer.SceneSpec``. UI clients can also supply ``template``
+    to start from a template factory and override only the fields they
+    want via ``template_overrides``.
+    """
+    scene_spec: Optional[dict] = None
+    template: Optional[str] = None
+    template_overrides: dict = Field(default_factory=dict)
+    prompt: str
+    negative_prompt: str = Field(default="low quality, blurry, watermark, text")
+    style_ref_path: Optional[str] = None     # reserved for IP-Adapter
+    refine_strength: float = Field(default=0.5, ge=0.0, le=1.0)
+    seed: Optional[int] = 42
+    steps: int = Field(default=25, ge=1, le=100)
+    guidance_scale: float = Field(default=6.5, ge=0.0, le=20.0)
+    cn_depth_scale: float = Field(default=0.7, ge=0.0, le=2.0)
+    cn_canny_scale: float = Field(default=0.5, ge=0.0, le=2.0)
+    temporal_mode: str = Field(default="per_frame")   # per_frame | animatediff
+    chunk_size: int = Field(default=16, ge=1, le=32)
+    chunk_overlap: int = Field(default=2, ge=0, le=8)
+
+
+class StoryboardScene(BaseModel):
+    """One shot in a multi-scene reel."""
+    template: str
+    template_overrides: dict = Field(default_factory=dict)
+    prompt: str
+    negative_prompt: Optional[str] = None
+
+
+class StoryboardRequest(BaseModel):
+    """Chain multiple neural-render scenes into one reel.
+
+    Each ``StoryboardScene`` is rendered independently with the shared render
+    settings below, then all clips are concatenated with ffmpeg.
+    """
+    scenes: List[StoryboardScene] = Field(default_factory=list)
+    refine_strength: float = Field(default=0.5, ge=0.0, le=1.0)
+    seed: Optional[int] = 42
+    steps: int = Field(default=25, ge=1, le=100)
+    guidance_scale: float = Field(default=6.5, ge=0.0, le=20.0)
+    cn_depth_scale: float = Field(default=0.7, ge=0.0, le=2.0)
+    cn_canny_scale: float = Field(default=0.5, ge=0.0, le=2.0)
+    temporal_mode: str = Field(default="per_frame")
+    chunk_size: int = Field(default=16, ge=1, le=32)
+    chunk_overlap: int = Field(default=2, ge=0, le=8)
+    shared_negative_prompt: str = Field(default="low quality, blurry, watermark, text")
+
+
 class SlideshowRequest(BaseModel):
     images: List[str] = Field(default_factory=list,
                                description="Ordered absolute paths of source images.")
@@ -2849,6 +2901,158 @@ def _run_slideshow(job_id: str, req: "SlideshowRequest"):
     except Exception as exc:
         _update_job(job_id, status="failed", error=str(exc),
                     message=f"Slideshow failed: {exc}")
+
+
+def _run_neural_render(job_id: str, req: "SceneRenderRequest"):
+    """Scene Builder job: Blender -> SDXL+ControlNet refine -> mp4."""
+    try:
+        _update_job(job_id, status="running", progress=2,
+                    message="Resolving scene spec...")
+        import blender_renderer as br
+        import neural_render as nr
+
+        if req.scene_spec:
+            spec_dict = dict(req.scene_spec)
+        elif req.template:
+            spec = br.load_template(req.template, **req.template_overrides)
+            spec_dict = spec.to_dict()
+        else:
+            _update_job(job_id, status="failed",
+                        error="scene_spec or template is required",
+                        message="Scene Render failed: missing scene_spec/template")
+            return
+
+        work_dir = os.path.join(OUTPUT_DIR, f"neural_render_{job_id}_work")
+        out_path = os.path.join(OUTPUT_DIR, f"neural_render_{job_id}.mp4")
+
+        def cb(cur, total, msg):
+            # Stage / build events come through with cur=0 (they update the
+            # message only). Don't let those regress an already-advanced
+            # progress bar — only raise progress monotonically.
+            if cur > 0:
+                _update_job(job_id, progress=float(cur), message=msg)
+            else:
+                _update_job(job_id, message=msg)
+
+        result_path = nr.generate_neural_render(
+            scene_spec=spec_dict,
+            prompt=req.prompt,
+            negative_prompt=req.negative_prompt,
+            style_ref_path=req.style_ref_path,
+            refine_strength=req.refine_strength,
+            seed=req.seed,
+            steps=req.steps,
+            guidance_scale=req.guidance_scale,
+            cn_depth_scale=req.cn_depth_scale,
+            cn_canny_scale=req.cn_canny_scale,
+            temporal_mode=req.temporal_mode,
+            chunk_size=req.chunk_size,
+            chunk_overlap=req.chunk_overlap,
+            work_dir=work_dir,
+            out_path=out_path,
+            progress_callback=cb,
+        )
+        _update_job(
+            job_id,
+            status="completed",
+            progress=100,
+            message="Scene Render complete.",
+            result={"video_path": result_path, "work_dir": work_dir},
+        )
+    except Exception as exc:
+        _update_job(job_id, status="failed", error=str(exc),
+                    message=f"Scene Render failed: {exc}")
+
+
+def _run_scene_storyboard(job_id: str, req: "StoryboardRequest"):
+    """Multi-scene reel: render each shot, then concatenate with ffmpeg."""
+    try:
+        _update_job(job_id, status="running", progress=1,
+                    message="Resolving storyboard...")
+        import blender_renderer as br
+        import neural_render as nr
+        from scene_generator import _concat_clips
+
+        if not req.scenes:
+            _update_job(job_id, status="failed",
+                        error="scenes is empty",
+                        message="Storyboard failed: no scenes")
+            return
+
+        n = len(req.scenes)
+        clip_paths: List[str] = []
+        work_root = os.path.join(OUTPUT_DIR, f"storyboard_{job_id}_work")
+        os.makedirs(work_root, exist_ok=True)
+
+        for i, scene in enumerate(req.scenes):
+            if scene.template not in br.TEMPLATES:
+                raise RuntimeError(f"Unknown template '{scene.template}' in scene {i+1}")
+            spec = br.load_template(scene.template, **scene.template_overrides)
+            spec_dict = spec.to_dict()
+
+            scene_work = os.path.join(work_root, f"scene_{i:02d}")
+            scene_out = os.path.join(OUTPUT_DIR, f"storyboard_{job_id}_s{i:02d}.mp4")
+            shot_label = f"Shot {i+1}/{n}"
+
+            # Map this scene's progress into [i/n .. (i+1)/n] of the overall job.
+            # Reserve the last 3% for concat.
+            span_start = int((i / n) * 97)
+            span_end = int(((i + 1) / n) * 97)
+
+            def scene_cb(cur, total, msg, _s=span_start, _e=span_end, _lbl=shot_label):
+                # cur=0 events are stage/build messages — update the UI label
+                # but don't let the overall progress bar slide back to the
+                # start of this shot's span.
+                if cur > 0:
+                    mapped = _s + ((cur - 0) / 100.0) * (_e - _s)
+                    _update_job(job_id, progress=float(mapped),
+                                message=f"{_lbl} · {msg}")
+                else:
+                    _update_job(job_id, message=f"{_lbl} · {msg}")
+
+            scene_cb(0, 100, f"starting {scene.template}")
+            path = nr.generate_neural_render(
+                scene_spec=spec_dict,
+                prompt=scene.prompt,
+                negative_prompt=scene.negative_prompt or req.shared_negative_prompt,
+                refine_strength=req.refine_strength,
+                seed=req.seed,
+                steps=req.steps,
+                guidance_scale=req.guidance_scale,
+                cn_depth_scale=req.cn_depth_scale,
+                cn_canny_scale=req.cn_canny_scale,
+                temporal_mode=req.temporal_mode,
+                chunk_size=req.chunk_size,
+                chunk_overlap=req.chunk_overlap,
+                work_dir=scene_work,
+                out_path=scene_out,
+                progress_callback=scene_cb,
+            )
+            clip_paths.append(path)
+
+        _update_job(job_id, progress=97, message=f"Concatenating {n} shots...")
+        final_path = os.path.join(OUTPUT_DIR, f"storyboard_{job_id}.mp4")
+        _concat_clips(clip_paths, final_path)
+
+        total_duration = sum(
+            float(br.load_template(s.template, **s.template_overrides).duration)
+            for s in req.scenes
+        )
+        _update_job(
+            job_id,
+            status="completed",
+            progress=100,
+            message=f"Storyboard complete: {n} shots · {total_duration:.1f}s",
+            result={
+                "video_path": final_path,
+                "clip_paths": clip_paths,
+                "num_scenes": n,
+                "total_duration": total_duration,
+            },
+        )
+    except Exception as exc:
+        _update_job(job_id, status="failed", error=str(exc),
+                    message=f"Storyboard failed: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -5326,6 +5530,85 @@ async def edit_slideshow(req: SlideshowRequest):
         raise HTTPException(status_code=422, detail=f"Audio not found: {req.audio_path}")
     job_id = _create_job("slideshow", req.model_dump())
     thread = threading.Thread(target=_run_slideshow, args=(job_id, req), daemon=True)
+    thread.start()
+    return _job_response(job_id)
+
+
+# ---------------------------------------------------------------------------
+# Scene Builder (Neural 3D Render) endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/api/v1/scene/templates")
+async def scene_templates():
+    """List available 3D scene templates for the Scene Builder UI."""
+    import blender_renderer as br
+    return {"templates": br.list_templates()}
+
+
+@app.post("/api/v1/scene/preview")
+async def scene_preview(req: SceneRenderRequest):
+    """Resolve scene_spec/template into a canonical SceneSpec dict for
+    client-side Three.js preview. Does not run Blender or diffusers.
+    """
+    import blender_renderer as br
+    if req.scene_spec:
+        spec = br.SceneSpec.from_dict(req.scene_spec)
+    elif req.template:
+        spec = br.load_template(req.template, **req.template_overrides)
+    else:
+        raise HTTPException(status_code=422,
+                            detail="scene_spec or template is required.")
+    return {"scene_spec": spec.to_dict(), "num_frames": spec.num_frames}
+
+
+@app.post("/api/v1/scene/render", response_model=JobResponse)
+async def scene_render(req: SceneRenderRequest):
+    """Kick off the full Neural 3D Render job."""
+    import blender_renderer as br
+    if not req.scene_spec and not req.template:
+        raise HTTPException(status_code=422,
+                            detail="scene_spec or template is required.")
+    if req.template and req.template not in br.TEMPLATES:
+        raise HTTPException(status_code=422,
+                            detail=f"Unknown template '{req.template}'.")
+    if req.style_ref_path and not os.path.isfile(req.style_ref_path):
+        raise HTTPException(status_code=422,
+                            detail=f"style_ref_path not found: {req.style_ref_path}")
+    if req.temporal_mode not in ("per_frame", "animatediff"):
+        raise HTTPException(status_code=422,
+                            detail="temporal_mode must be 'per_frame' or 'animatediff'")
+    job_id = _create_job("neural_render", req.model_dump())
+    thread = threading.Thread(target=_run_neural_render, args=(job_id, req), daemon=True)
+    thread.start()
+    return _job_response(job_id)
+
+
+@app.post("/api/v1/scene/storyboard", response_model=JobResponse)
+async def scene_storyboard(req: StoryboardRequest):
+    """Render a multi-scene reel. Each scene is a neural-render pass; the
+    resulting mp4s are concatenated into one final file."""
+    import blender_renderer as br
+    if not req.scenes:
+        raise HTTPException(status_code=422, detail="scenes must not be empty.")
+    if len(req.scenes) > 12:
+        raise HTTPException(status_code=422,
+                            detail="at most 12 scenes per storyboard.")
+    for i, s in enumerate(req.scenes):
+        if s.template not in br.TEMPLATES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown template '{s.template}' at scene index {i}."
+            )
+        if not s.prompt.strip():
+            raise HTTPException(
+                status_code=422,
+                detail=f"Empty prompt at scene index {i}."
+            )
+    if req.temporal_mode not in ("per_frame", "animatediff"):
+        raise HTTPException(status_code=422,
+                            detail="temporal_mode must be 'per_frame' or 'animatediff'")
+    job_id = _create_job("scene_storyboard", req.model_dump())
+    thread = threading.Thread(target=_run_scene_storyboard, args=(job_id, req), daemon=True)
     thread.start()
     return _job_response(job_id)
 

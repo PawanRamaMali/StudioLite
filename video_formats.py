@@ -128,6 +128,7 @@ ENGINE_DIM_STRIDE: dict[str, int] = {
     "ltx23_distilled_gguf": 32,
     "vace_1.3b": 16,
     "wan": 16,
+    "blender_neural": 8,   # SDXL VAE downsample
 }
 
 

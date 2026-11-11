@@ -1,0 +1,203 @@
+"""
+Neural 3D Render: Blender render -> ControlNet refine -> mp4.
+
+End-to-end driver for the Scene Builder feature. The API server's
+``_run_neural_render`` job runner calls ``generate_neural_render``; the
+orchestration module itself has no FastAPI or job-registry dependency so
+it can be used from CLI, tests, or notebooks.
+
+Pipeline:
+
+1. ``blender_renderer.render_subprocess`` writes RGB + depth + normal PNG
+   sequences into ``work_dir/frames/``.
+2. For each RGB frame, ``imagegen.neural_refine_frame`` (or the chunked
+   ``neural_refine_chunk`` with AnimateDiff) produces a photoreal variant.
+3. The refined PNG sequence is written to ``work_dir/refined/``.
+4. ffmpeg encodes an mp4 at ``out_path``.
+
+The refined frames use a fixed per-scene seed. Combined with the depth +
+canny ControlNet conditioning, this keeps composition locked frame-to-frame
+even in the baseline per-frame mode (no AnimateDiff motion adapter needed
+for first-pass quality).
+"""
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Callable, List, Optional
+
+logger = logging.getLogger(__name__)
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+OUTPUT_DIR = os.path.join(ROOT_DIR, ".mp")
+
+
+def _ffmpeg_png_sequence_to_mp4(
+    frames_glob: str,
+    out_mp4: str,
+    fps: int,
+    crf: int = 18,
+    runner: Optional[Callable] = None,
+) -> str:
+    """Encode a PNG sequence into an h264 mp4. ``runner`` lets tests stub
+    subprocess.run."""
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-framerate", str(fps),
+        "-i", frames_glob,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-preset", "medium", "-crf", str(crf),
+        out_mp4,
+    ]
+    (runner or subprocess.run)(cmd, check=True)
+    return out_mp4
+
+
+def _depth_sibling(rgb_path: str) -> Optional[str]:
+    """Blender's compositor writes ``f_00001_depth.png`` next to
+    ``f_00001.png``. Return the depth path if it exists, else None."""
+    p = Path(rgb_path)
+    cand = p.with_name(p.stem + "_depth.png")
+    return str(cand) if cand.exists() else None
+
+
+def generate_neural_render(
+    scene_spec: dict,
+    prompt: str,
+    negative_prompt: str = "",
+    style_ref_path: Optional[str] = None,       # reserved for IP-Adapter wiring
+    refine_strength: float = 0.5,
+    seed: Optional[int] = 42,
+    steps: int = 25,
+    guidance_scale: float = 6.5,
+    cn_depth_scale: float = 0.7,
+    cn_canny_scale: float = 0.5,
+    temporal_mode: str = "per_frame",
+    chunk_size: int = 16,
+    chunk_overlap: int = 2,
+    work_dir: Optional[str] = None,
+    out_path: Optional[str] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    # Injection points for tests and alternate impls.
+    _renderer=None,       # callable(spec, out_dir, progress_cb) -> list[str]
+    _refiner=None,        # callable(frames, **kw) -> list[PIL.Image]
+    _encoder=None,        # callable(frames_glob, out_mp4, fps) -> path
+) -> str:
+    """Full Blender-render + SDXL-refine + mp4 encode pipeline.
+
+    Returns the absolute path to the encoded mp4.
+
+    Progress buckets (percent of overall job):
+    - 0-30: Blender render
+    - 30-90: SDXL refine
+    - 90-100: ffmpeg encode
+    """
+    # Lazy imports: these modules pull in heavy deps (torch, diffusers).
+    import blender_renderer as br
+    import imagegen
+
+    spec = br.SceneSpec.from_dict(scene_spec)
+    work_dir = work_dir or os.path.join(OUTPUT_DIR, f"neural_render_{os.getpid()}_work")
+    frames_dir = os.path.join(work_dir, "frames")
+    refined_dir = os.path.join(work_dir, "refined")
+    os.makedirs(frames_dir, exist_ok=True)
+    os.makedirs(refined_dir, exist_ok=True)
+
+    if out_path is None:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        out_path = os.path.join(OUTPUT_DIR, f"neural_render_{Path(work_dir).name}.mp4")
+
+    # ----- 1. Blender render -----
+    def render_cb(cur, total, msg):
+        if progress_callback:
+            progress_callback(int(cur / total * 30), 100, f"Blender: {msg}")
+
+    renderer = _renderer or br.render_subprocess
+    rgb_frames = renderer(spec, frames_dir, progress_callback=render_cb)
+    if not rgb_frames:
+        raise RuntimeError("Blender produced no frames")
+
+    # ----- 2. Build frame dicts for refine -----
+    frame_dicts = [
+        {"rgb": p, "depth": _depth_sibling(p)}
+        for p in rgb_frames
+    ]
+
+    # ----- 3. SDXL refine -----
+    def refine_cb(i, n, msg):
+        if progress_callback:
+            progress_callback(30 + int(i / max(n, 1) * 60), 100, f"Refine: {msg}")
+
+    refiner = _refiner or imagegen.neural_refine_chunk
+    refined_imgs = refiner(
+        frame_dicts,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        strength=refine_strength,
+        seed=seed,
+        cn_depth_scale=cn_depth_scale,
+        cn_canny_scale=cn_canny_scale,
+        steps=steps,
+        guidance_scale=guidance_scale,
+        chunk_size=chunk_size,
+        overlap=chunk_overlap,
+        temporal_mode=temporal_mode,
+        progress_callback=refine_cb,
+    )
+
+    # ----- 4. Write refined PNG sequence -----
+    for i, img in enumerate(refined_imgs, start=1):
+        img.save(os.path.join(refined_dir, f"r_{i:05d}.png"))
+
+    # ----- 5. ffmpeg encode -----
+    if progress_callback:
+        progress_callback(90, 100, "Encoding mp4")
+    frames_glob = os.path.join(refined_dir, "r_%05d.png")
+    encoder = _encoder or _ffmpeg_png_sequence_to_mp4
+    encoder(frames_glob, out_path, fps=spec.fps)
+
+    if progress_callback:
+        progress_callback(100, 100, "Done")
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Tiny CLI for manual testing
+# ---------------------------------------------------------------------------
+
+def _cli():
+    import argparse, json
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--template", default="paper_plane_city")
+    ap.add_argument("--prompt", required=True)
+    ap.add_argument("--neg", default="low quality, blurry, watermark")
+    ap.add_argument("--duration", type=float, default=3.0)
+    ap.add_argument("--fps", type=int, default=16)
+    ap.add_argument("--w", type=int, default=544)
+    ap.add_argument("--h", type=int, default=960)
+    ap.add_argument("--strength", type=float, default=0.5)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+
+    import blender_renderer as br
+    spec = br.load_template(
+        args.template, duration=args.duration, fps=args.fps,
+        resolution=(args.w, args.h),
+    )
+    out = generate_neural_render(
+        scene_spec=spec.to_dict(),
+        prompt=args.prompt,
+        negative_prompt=args.neg,
+        refine_strength=args.strength,
+        seed=args.seed,
+        out_path=args.out,
+        progress_callback=lambda c, t, m: print(f"[{c:3d}/{t}] {m}"),
+    )
+    print(f"ok: {out}")
+
+
+if __name__ == "__main__":
+    _cli()

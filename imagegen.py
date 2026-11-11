@@ -49,7 +49,19 @@ _qwen_edit_pipe = None  # Qwen-Image-Edit-2509 - current SOTA local instruction 
 _blip_processor = None
 _blip_model = None
 
+# Neural 3D Render adapters. See _load_sdxl_cn_img2img / _load_animatediff_sdxl_cn.
+_controlnet_models: dict = {}      # kind -> ControlNetModel
+_controlnet_pipe = None            # StableDiffusionXLControlNetImg2ImgPipeline
+_controlnet_pipe_key: tuple = ()   # the (depth, canny, ...) tuple the pipe was built for
+_animatediff_cn_pipe = None        # AnimateDiffSDXLControlNetPipeline-equivalent
+_animatediff_adapter = None        # MotionAdapter
+
 INSTRUCT_PIX2PIX_REPO = "timbrooks/instruct-pix2pix"
+SDXL_CN_HF = {
+    "depth": "diffusers/controlnet-depth-sdxl-1.0",
+    "canny": "diffusers/controlnet-canny-sdxl-1.0",
+}
+ANIMATEDIFF_SDXL_HF = "guoyww/animatediff-motion-adapter-sdxl-beta"
 
 # Qwen-Image-Edit-2509 - Apache-2.0, GGUF Q4_K_S transformer + base components.
 # 5-10x better than InstructPix2Pix on instruction edits per GEdit-Bench.
@@ -316,6 +328,354 @@ def _load_img2img():
     if torch.cuda.is_available():
         _img2img_pipe.to("cuda")
     return _img2img_pipe
+
+
+# ---------------------------------------------------------------------------
+# Neural 3D Render: SDXL ControlNet img2img (depth + canny)
+# ---------------------------------------------------------------------------
+
+def _load_controlnet(kind: str):
+    """Lazy-download and cache one ControlNetModel. Shared across the
+    img2img and animatediff pipes."""
+    if kind not in SDXL_CN_HF:
+        raise ValueError(f"Unknown ControlNet kind '{kind}'. "
+                         f"Known: {list(SDXL_CN_HF)}")
+    if kind in _controlnet_models:
+        return _controlnet_models[kind]
+    from diffusers import ControlNetModel
+    cn = ControlNetModel.from_pretrained(
+        SDXL_CN_HF[kind],
+        torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+    )
+    _controlnet_models[kind] = cn
+    return cn
+
+
+def _load_sdxl_cn_img2img(cn_kinds: list = None):
+    """SDXL Img2Img wrapped in a ControlNet pipeline. Shares weights with the
+    cached T2I pipe so we don't double-load SDXL (~6.5GB).
+
+    ``cn_kinds`` is a list of ControlNet types to stack, e.g.
+    ``['depth', 'canny']``. Order matters: ControlNet images passed at
+    inference must be in the same order.
+
+    The pipe is cached by (kinds) tuple so repeated calls with the same
+    kinds return the same instance.
+    """
+    global _controlnet_pipe, _controlnet_pipe_key
+    cn_kinds = cn_kinds or ["depth", "canny"]
+    key = tuple(cn_kinds)
+    if _controlnet_pipe is not None and _controlnet_pipe_key == key:
+        return _controlnet_pipe
+
+    import reelforge
+    reelforge.rf_load_sdxl_pipeline()
+    if reelforge._sdxl_pipe is None:
+        raise RuntimeError("SDXL pipeline failed to load")
+
+    cns = [_load_controlnet(k) for k in cn_kinds]
+    from diffusers import (
+        StableDiffusionXLControlNetImg2ImgPipeline,
+        MultiControlNetModel,
+    )
+    controlnet = cns[0] if len(cns) == 1 else MultiControlNetModel(cns)
+
+    _controlnet_pipe = StableDiffusionXLControlNetImg2ImgPipeline(
+        vae=reelforge._sdxl_pipe.vae,
+        text_encoder=reelforge._sdxl_pipe.text_encoder,
+        text_encoder_2=reelforge._sdxl_pipe.text_encoder_2,
+        tokenizer=reelforge._sdxl_pipe.tokenizer,
+        tokenizer_2=reelforge._sdxl_pipe.tokenizer_2,
+        unet=reelforge._sdxl_pipe.unet,
+        scheduler=reelforge._sdxl_pipe.scheduler,
+        controlnet=controlnet,
+    )
+    if torch.cuda.is_available():
+        # cpu_offload keeps the base SDXL on CPU between frames so we have
+        # VRAM headroom for the ControlNet weights (~5GB each).
+        try:
+            _controlnet_pipe.enable_model_cpu_offload()
+        except Exception:
+            _controlnet_pipe.to("cuda")
+        try:
+            _controlnet_pipe.enable_vae_tiling()
+        except Exception:
+            pass
+    _controlnet_pipe_key = key
+    return _controlnet_pipe
+
+
+def _canny_from_rgb(rgb_pil: "PIL.Image.Image",
+                    low: int = 100, high: int = 200) -> "PIL.Image.Image":
+    """Compute a canny edge map on a PIL RGB image. Return PIL RGB (3ch).
+
+    SDXL-canny-ControlNet expects a 3-channel RGB image where R=G=B=edges.
+    We fall back to PIL-only edge detection if OpenCV isn't importable
+    (older tests, CI without cv2).
+    """
+    import numpy as np
+    arr = np.asarray(rgb_pil.convert("RGB"))
+    try:
+        import cv2  # type: ignore
+        gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+        edges = cv2.Canny(gray, low, high)
+    except Exception:
+        # PIL-only fallback: grayscale + Sobel-approximation.
+        from PIL import ImageFilter
+        gray = rgb_pil.convert("L").filter(ImageFilter.FIND_EDGES)
+        edges = np.asarray(gray)
+    rgb_edges = np.stack([edges, edges, edges], axis=-1).astype("uint8")
+    return PIL.Image.fromarray(rgb_edges)
+
+
+def _prepare_depth_image(depth_path: str) -> "PIL.Image.Image":
+    """Open the Blender-rendered depth image (16-bit greyscale PNG) and
+    return a 3-channel RGB PIL image normalized to [0,255]. SDXL-depth-
+    ControlNet expects a greyscale depth encoded as RGB."""
+    import numpy as np
+    img = PIL.Image.open(depth_path)
+    arr = np.asarray(img).astype("float32")
+    if arr.ndim == 3:
+        arr = arr[..., 0]
+    lo, hi = float(arr.min()), float(arr.max())
+    if hi - lo > 1e-6:
+        arr = (arr - lo) / (hi - lo)
+    arr = (arr * 255.0).clip(0, 255).astype("uint8")
+    rgb = np.stack([arr, arr, arr], axis=-1)
+    return PIL.Image.fromarray(rgb)
+
+
+def _load_animatediff_sdxl_cn(cn_kinds: Optional[list] = None):
+    """Load AnimateDiff-SDXL MotionAdapter and wrap it around the shared
+    SDXL base + ControlNet. Enables chunked temporal refinement.
+
+    This path is OPTIONAL: if the motion adapter isn't available the caller
+    falls back to per-frame refine with fixed seed + strong ControlNet, which
+    is temporally stable enough for the Blender-anchored case.
+    """
+    global _animatediff_cn_pipe, _animatediff_adapter
+    if _animatediff_cn_pipe is not None:
+        return _animatediff_cn_pipe
+
+    import reelforge
+    reelforge.rf_load_sdxl_pipeline()
+    if reelforge._sdxl_pipe is None:
+        raise RuntimeError("SDXL pipeline failed to load")
+
+    from diffusers import MotionAdapter
+    _animatediff_adapter = MotionAdapter.from_pretrained(
+        ANIMATEDIFF_SDXL_HF,
+        torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+    )
+    try:
+        from diffusers import AnimateDiffSDXLPipeline
+    except ImportError as e:
+        raise RuntimeError(
+            "AnimateDiffSDXLPipeline isn't in this diffusers build. "
+            "Either upgrade diffusers or set temporal_mode='per_frame' "
+            f"when calling neural_refine_chunk. Original: {e}"
+        )
+
+    cn_kinds = cn_kinds or ["depth", "canny"]
+    cns = [_load_controlnet(k) for k in cn_kinds]
+    from diffusers import MultiControlNetModel
+    controlnet = cns[0] if len(cns) == 1 else MultiControlNetModel(cns)
+
+    _animatediff_cn_pipe = AnimateDiffSDXLPipeline.from_pipe(
+        reelforge._sdxl_pipe,
+        motion_adapter=_animatediff_adapter,
+        controlnet=controlnet,
+    )
+    if torch.cuda.is_available():
+        try:
+            _animatediff_cn_pipe.enable_model_cpu_offload()
+        except Exception:
+            _animatediff_cn_pipe.to("cuda")
+        try:
+            _animatediff_cn_pipe.enable_vae_tiling()
+        except Exception:
+            pass
+    return _animatediff_cn_pipe
+
+
+def neural_refine_chunk(
+    frames: list,
+    prompt: str = "",
+    negative_prompt: str = "",
+    strength: float = 0.5,
+    seed: Optional[int] = None,
+    cn_depth_scale: float = 0.7,
+    cn_canny_scale: float = 0.5,
+    steps: int = 25,
+    guidance_scale: float = 6.5,
+    chunk_size: int = 16,
+    overlap: int = 2,
+    temporal_mode: str = "per_frame",
+    progress_callback: Optional[Callable] = None,
+) -> list:
+    """Refine a sequence of Blender-rendered frames.
+
+    ``frames`` is a list of ``{"rgb": path, "depth": Optional[path]}`` dicts.
+    Canny is computed on the fly.
+
+    ``temporal_mode``:
+    - ``"per_frame"`` (default): single-frame SDXL img2img + ControlNet with
+      a fixed seed, which keeps geometry locked frame-to-frame. This is the
+      reliable baseline — the Blender render handles motion, the depth +
+      canny conditioning handles composition, the fixed seed keeps noise
+      patterns stable. Flicker is low because strength is low (~0.5).
+    - ``"animatediff"``: experimental AnimateDiff-SDXL motion adapter in
+      ``chunk_size`` sized batches with ``overlap`` frames of continuation
+      between chunks. Requires the motion adapter weights to be present.
+
+    Returns a list of refined PIL images, same length and order as
+    ``frames``.
+    """
+    results: list = []
+    n = len(frames)
+    if n == 0:
+        return results
+
+    if temporal_mode == "animatediff":
+        # Batch-refine with the motion adapter.
+        _load_animatediff_sdxl_cn(["depth", "canny"])
+        start = 0
+        chunk_idx = 0
+        step = max(1, chunk_size - overlap)
+        while start < n:
+            end = min(n, start + chunk_size)
+            chunk = frames[start:end]
+            if progress_callback:
+                progress_callback(chunk_idx, (n + step - 1) // step,
+                                  f"AnimateDiff chunk {start}-{end}/{n}")
+            chunk_out = _refine_chunk_animatediff(
+                chunk, prompt, negative_prompt, strength, seed,
+                cn_depth_scale, cn_canny_scale, steps, guidance_scale,
+            )
+            # Drop overlap from the FRONT of every chunk after the first,
+            # since those frames were already covered by the previous chunk.
+            drop = overlap if start > 0 else 0
+            results.extend(chunk_out[drop:])
+            start += step
+            chunk_idx += 1
+        return results
+
+    # Per-frame mode (default, robust)
+    for i, fd in enumerate(frames):
+        if progress_callback:
+            progress_callback(i, n, f"refining frame {i+1}/{n}")
+        img = neural_refine_frame(
+            rgb_path=fd["rgb"],
+            depth_path=fd.get("depth"),
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            strength=strength,
+            seed=seed,  # SAME seed for every frame — this is intentional for
+                       # temporal stability (same initial noise → same style).
+            cn_depth_scale=cn_depth_scale,
+            cn_canny_scale=cn_canny_scale,
+            steps=steps,
+            guidance_scale=guidance_scale,
+        )
+        results.append(img)
+    return results
+
+
+def _refine_chunk_animatediff(
+    chunk: list, prompt: str, negative_prompt: str,
+    strength: float, seed: Optional[int],
+    cn_depth_scale: float, cn_canny_scale: float,
+    steps: int, guidance_scale: float,
+) -> list:
+    """One chunk pass through AnimateDiff-SDXL + ControlNet. Returns list of
+    PIL images."""
+    pipe = _animatediff_cn_pipe
+    rgbs = [PIL.Image.open(fd["rgb"]).convert("RGB") for fd in chunk]
+    cannys = [_canny_from_rgb(rgb) for rgb in rgbs]
+    depths = [_prepare_depth_image(fd["depth"]) if fd.get("depth") else None
+              for fd in chunk]
+    # Interleave depth + canny per frame as MultiControlNet expects.
+    if any(d is not None for d in depths):
+        control_images = [[d if d else cannys[i], cannys[i]]
+                          for i, d in enumerate(depths)]
+        cn_scales = [cn_depth_scale, cn_canny_scale]
+    else:
+        control_images = cannys
+        cn_scales = cn_canny_scale
+
+    gen = None
+    if seed is not None:
+        gen = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(int(seed))
+
+    out = pipe(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        num_frames=len(chunk),
+        image=rgbs,
+        control_image=control_images,
+        controlnet_conditioning_scale=cn_scales,
+        strength=float(strength),
+        num_inference_steps=int(steps),
+        guidance_scale=float(guidance_scale),
+        generator=gen,
+    )
+    # AnimateDiff pipes return a video (list of lists) or a VideoFrames object.
+    frames_out = out.frames[0] if hasattr(out, "frames") else out.images
+    return list(frames_out)
+
+
+def neural_refine_frame(
+    rgb_path: str,
+    depth_path: Optional[str] = None,
+    canny_image: Optional["PIL.Image.Image"] = None,
+    prompt: str = "",
+    negative_prompt: str = "",
+    strength: float = 0.5,
+    seed: Optional[int] = None,
+    cn_depth_scale: float = 0.7,
+    cn_canny_scale: float = 0.5,
+    steps: int = 30,
+    guidance_scale: float = 6.5,
+) -> "PIL.Image.Image":
+    """Refine one Blender-rendered frame with SDXL img2img + ControlNet.
+
+    Preserves geometry via the depth and canny conditioning while letting
+    SDXL re-paint surface detail from the prompt. Returns a PIL image.
+    """
+    cn_kinds = []
+    cn_images = []
+    cn_scales = []
+    if depth_path is not None and os.path.isfile(depth_path):
+        cn_kinds.append("depth")
+        cn_images.append(_prepare_depth_image(depth_path))
+        cn_scales.append(cn_depth_scale)
+    rgb = PIL.Image.open(rgb_path).convert("RGB")
+    if canny_image is None:
+        canny_image = _canny_from_rgb(rgb)
+    cn_kinds.append("canny")
+    cn_images.append(canny_image)
+    cn_scales.append(cn_canny_scale)
+
+    if not cn_kinds:
+        raise ValueError("neural_refine_frame needs at least one ControlNet input")
+
+    pipe = _load_sdxl_cn_img2img(cn_kinds)
+    gen = None
+    if seed is not None:
+        gen = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(int(seed))
+
+    out = pipe(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        image=rgb,
+        control_image=cn_images if len(cn_images) > 1 else cn_images[0],
+        controlnet_conditioning_scale=cn_scales if len(cn_scales) > 1 else cn_scales[0],
+        strength=float(strength),
+        num_inference_steps=int(steps),
+        guidance_scale=float(guidance_scale),
+        generator=gen,
+    )
+    return out.images[0]
 
 
 def qwen_edit_available() -> bool:

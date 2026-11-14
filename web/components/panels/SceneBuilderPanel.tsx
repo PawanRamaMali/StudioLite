@@ -30,20 +30,38 @@ const SceneViewport = dynamic(
 );
 
 const DEFAULT_PROMPTS: Record<string, string> = {
+  // The hero paper plane is locked by the Blender IDMask + raw-pixel paste
+  // in neural_render._composite_hero_mask, so the SDXL prompt does NOT
+  // need to describe it — and MUST not, because any "paper plane" tokens
+  // in the positive make SDXL paint extra planes on nearby canny edges
+  // (building parapets, awnings). Describe the scene only.
   paper_plane_city:
-    "A paper plane gliding over a rainy neon city at dusk. Cinematic film look, shallow depth of field, soft rain, warm orange and cool cyan neon reflections.",
+    "A rainy neon city at dusk, viewed down an avenue of brick and glass highrises. Cinematic film look, shallow depth of field, soft falling rain streaks, warm orange sodium streetlamps, cool cyan neon signs, reflections on wet asphalt, volumetric atmospheric haze, 35mm film grain.",
   forest_walk:
-    "Walk through a sunlit forest. Shafts of light through tall trees, soft moss ground, slow dolly push.",
+    "Walk through a sunlit pine forest. Shafts of golden volumetric light through tall trees, soft moss and pine-needle ground, slow dolly push, cinematic haze, 35mm film grain.",
   product_shot:
-    "Studio product shot on a seamless white background. Soft rim light, shallow depth of field, premium advertising look.",
+    "Studio product shot on a seamless white background. Soft rim light, shallow depth of field, premium advertising look, subtle film grain.",
   room_interior:
-    "Cozy room interior at golden hour, warm practical lamps, a single hero object rotating slowly, cinematic grade.",
+    "Cozy room interior at golden hour, warm practical lamps, a single hero object rotating slowly, cinematic grade, soft volumetric light from a window.",
 };
 
+// Negative prompt locked across all templates. Hero objects (paper plane,
+// leaf) are already pixel-faithfully composited from the raw Blender render
+// via the IDMask pipeline, so we aggressively ban SDXL from inventing any
+// aircraft/origami-shaped hallucinations on background canny edges.
+const DEFAULT_NEGATIVE_PROMPT =
+  "low quality, blurry, watermark, text, distorted, " +
+  "paper plane, paper airplane, origami, origami bird, origami crane, " +
+  "airplane, aircraft, toy plane, cartoon plane, folded paper, " +
+  "flying object, bird, drone, kite";
+
 const PRESETS: { id: string; label: string; strength: number; steps: number }[] = [
-  { id: "faithful", label: "Faithful", strength: 0.35, steps: 25 },
-  { id: "balanced", label: "Balanced", strength: 0.5, steps: 30 },
-  { id: "painterly", label: "Painterly", strength: 0.7, steps: 35 },
+  // Strength bumped across the board after a test render showed strength=0.5
+  // barely moved the pixels (avg RGB shift ~0.3 %) — the refine was closer to
+  // an atmospheric overlay than a real resurfacing pass.
+  { id: "faithful", label: "Faithful", strength: 0.45, steps: 28 },
+  { id: "balanced", label: "Balanced", strength: 0.65, steps: 32 },
+  { id: "painterly", label: "Painterly", strength: 0.8, steps: 38 },
 ];
 
 /** Pre-built story templates. Each produces a full reel of a target length. */
@@ -139,10 +157,10 @@ export default function SceneBuilderPanel() {
   const [templateId, setTemplateId] = useState<string>("paper_plane_city");
   const [prompt, setPrompt] = useState<string>(DEFAULT_PROMPTS.paper_plane_city);
   const [negativePrompt, setNegativePrompt] = useState<string>(
-    "low quality, blurry, watermark, text, distorted"
+    DEFAULT_NEGATIVE_PROMPT
   );
-  const [strength, setStrength] = useState(0.5);
-  const [steps, setSteps] = useState(30);
+  const [strength, setStrength] = useState(0.65);
+  const [steps, setSteps] = useState(32);
   const [seed, setSeed] = useState(42);
   const [temporalMode, setTemporalMode] = useState<"per_frame" | "animatediff">("per_frame");
   const [duration, setDuration] = useState(3);

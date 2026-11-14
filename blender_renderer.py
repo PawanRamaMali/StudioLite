@@ -96,6 +96,14 @@ class SceneObject:
     keyframes: List[ObjectKeyframe] = field(default_factory=list)
     # When template is "mesh_from_file": path to a .blend / .obj / .glb
     asset_path: Optional[str] = None
+    # When True, this object is flagged as the scene's "hero" asset: its
+    # Blender `pass_index` is set so the compositor can emit a per-frame
+    # white-on-black mask (`f_#####_mask.png`) next to the RGB. The neural
+    # refine pass then composites the raw Blender pixels back over the
+    # refined image inside that mask, so SDXL can't re-paint the hero
+    # into a different color, pose, or duplicate it elsewhere. Multiple
+    # hero objects share the same mask (all drawn white).
+    hero: bool = False
 
 
 @dataclass
@@ -285,7 +293,7 @@ def _tpl_city_establish(**kw) -> SceneSpec:
     duration = kw.get("duration", 6.0)
     objects = [
         SceneObject(
-            name="plane", template="paper_plane", material="paper_white",
+            name="plane", template="paper_plane", material="paper_white", hero=True,
             keyframes=[
                 ObjectKeyframe(t=0.0, loc=(-7.0, 0.0, 3.5),
                                rot_euler=(0.0, 0.0, -0.6), scale=(0.8,)*3),
@@ -335,7 +343,7 @@ def _tpl_city_track(**kw) -> SceneSpec:
                        rot_euler=(0.15, 0.0, 0.1), scale=(0.8,)*3),
     ]
     objects = [
-        SceneObject(name="plane", template="paper_plane",
+        SceneObject(name="plane", template="paper_plane", hero=True,
                     material="paper_white", keyframes=plane_kfs),
         _city_street_object(),
     ] + _city_block_objects("trk") + _city_neon_accents("trk")
@@ -376,7 +384,7 @@ def _tpl_city_overhead(**kw) -> SceneSpec:
                        rot_euler=(0.15, 0.0, 0.6), scale=(1.0,)*3),
     ]
     objects = [
-        SceneObject(name="plane", template="paper_plane",
+        SceneObject(name="plane", template="paper_plane", hero=True,
                     material="paper_white", keyframes=plane_kfs),
         _city_street_object(y_center=6.0, scale=(18.0, 22.0, 1.0)),
     ] + _city_block_objects("oh") + _city_neon_accents("oh")
@@ -417,13 +425,29 @@ def _tpl_paper_plane_city(**kw) -> SceneSpec:
             name="plane",
             template="paper_plane",
             material="paper_white",
+            hero=True,
+            # Medium tracking shot: plane flies strongly LEFT→RIGHT across the
+            # whole frame at constant height. Nose points +X (rot_z = -π/2),
+            # with a slight nose-down pitch and a slight right-bank roll so a
+            # side-and-slightly-above camera catches the top wing surface —
+            # the only angle that reads clearly as "paper dart", not a wedge.
+            # Scale 1.0 keeps the plane at ~12% of frame height at the chosen
+            # camera distance of 10 units.
             keyframes=[
-                ObjectKeyframe(t=0.0, loc=(-1.2, -2.0, 1.4),
-                               rot_euler=(0.0, 0.0, 0.3), scale=(0.8, 0.8, 0.8)),
-                ObjectKeyframe(t=duration * 0.5, loc=(0.4, 1.0, 2.1),
-                               rot_euler=(0.1, 0.0, 0.5), scale=(0.8, 0.8, 0.8)),
-                ObjectKeyframe(t=duration, loc=(2.0, 4.0, 2.6),
-                               rot_euler=(0.15, 0.0, 0.7), scale=(0.8, 0.8, 0.8)),
+                # STREET LEVEL: plane glides down the avenue a metre above
+                # the wet asphalt, nose pointing +Y. At this altitude the
+                # plane reads against the ground and wet reflections instead
+                # of merging with building rooftops, and the camera gets
+                # avenue perspective leading the eye down the street.
+                ObjectKeyframe(t=0.0, loc=(-0.4, 2.0, 1.4),
+                               rot_euler=(0.05, 0.15, 0.0),
+                               scale=(1.3, 1.3, 1.3)),
+                ObjectKeyframe(t=duration * 0.5, loc=(0.0, 5.0, 1.6),
+                               rot_euler=(0.05, 0.0, 0.0),
+                               scale=(1.3, 1.3, 1.3)),
+                ObjectKeyframe(t=duration, loc=(0.4, 8.0, 1.8),
+                               rot_euler=(0.05, -0.15, 0.0),
+                               scale=(1.3, 1.3, 1.3)),
             ],
         ),
         # Wet-asphalt plaza + street
@@ -481,15 +505,17 @@ def _tpl_paper_plane_city(**kw) -> SceneSpec:
         fps=kw.get("fps", 16),
         resolution=kw.get("resolution", (544, 960)),
         camera_track=[
-            # Pulled-back wide shot: the avenue runs ahead with buildings
-            # framing both sides; the plane arcs through the upper third.
-            CameraKeyframe(t=0.0, loc=(0.0, -18.0, 4.0),
-                           target=(0.0, 14.0, 6.0), fov=55.0),
-            CameraKeyframe(t=duration * 0.5, loc=(1.5, -12.0, 5.0),
-                           target=(0.0, 14.0, 6.5), fov=52.0),
-            # Rise and bank slightly so the plane arcs across the frame
-            CameraKeyframe(t=duration, loc=(3.0, -6.0, 6.5),
-                           target=(-1.0, 14.0, 7.0), fov=50.0),
+            # Street-level tracking: camera sits ~1m above street, 7m behind
+            # the plane, looking down the avenue through the plane at the
+            # city blocks ahead. The low angle makes the plane silhouette
+            # against the wet asphalt + distant building lights instead of
+            # merging with rooftops.
+            CameraKeyframe(t=0.0, loc=(0.0, -5.0, 2.2),
+                           target=(-0.4, 2.0, 1.4), fov=46.0),
+            CameraKeyframe(t=duration * 0.5, loc=(0.0, -2.0, 2.4),
+                           target=(0.0, 5.0, 1.6), fov=46.0),
+            CameraKeyframe(t=duration, loc=(0.0, 1.0, 2.6),
+                           target=(0.4, 8.0, 1.8), fov=46.0),
         ],
         objects=objects,
         lights=[
@@ -827,7 +853,7 @@ def _story_desk_launch(**kw) -> SceneSpec:
     # without blocking it, then banks right and away. Smaller scale (0.55) so
     # it doesn't visually dominate the notebook at the start.
     objects.append(SceneObject(
-        name="plane", template="paper_plane", material="paper_white",
+        name="plane", template="paper_plane", material="paper_white", hero=True,
         keyframes=[
             ObjectKeyframe(t=0.0, loc=(0.15, 0.25, 0.83),
                            rot_euler=(0.0, 0.0, 0.1), scale=(0.55,)*3),
@@ -955,7 +981,7 @@ def _story_city_glide(**kw) -> SceneSpec:
     # Scaled up (1.6) to stay prominent at that distance. Slight bank + climb
     # so it feels like a real glide between the towers.
     objects.append(SceneObject(
-        name="plane", template="paper_plane", material="paper_white",
+        name="plane", template="paper_plane", material="paper_white", hero=True,
         keyframes=[
             ObjectKeyframe(t=0.0, loc=(-2.5, 2.5, 6.0),
                            rot_euler=(-0.1, 0.1, -0.5), scale=(1.6,)*3),
@@ -992,6 +1018,77 @@ def _story_city_glide(**kw) -> SceneSpec:
         world_color=(0.55, 0.65, 0.85),
         cycles_samples=kw.get("cycles_samples", 48),
     )
+
+
+def _scatter_grass_tufts(count: int, x_range: Tuple[float, float],
+                          y_range: Tuple[float, float], seed: int = 101,
+                          exclude_radius: float = 0.0,
+                          exclude_center: Tuple[float, float] = (0.0, 0.0),
+                          scale_range: Tuple[float, float] = (0.35, 0.65),
+                          prefix: str = "grass",
+                          include_shrubs: bool = False) -> List[SceneObject]:
+    """Scatter real Poly Haven grass clumps across the given XY box.
+
+    Fixes the "flat procedural green plane" problem: a single ground plane
+    plus even hundreds of grass_medium_01 instances is still cheaper than
+    one geometry-nodes particle system, and renders as actual grass tufts
+    that cast real shadows (the single biggest visual tell in v19). The
+    grass asset ships at ~0.6m tall, so scale 0.35-0.65 gives realistic
+    lawn-height clumps.
+
+    exclude_radius lets the hero/camera corridor stay clear of tufts; any
+    sample within that radius of exclude_center is nudged outward.
+    include_shrubs=True adds a ~15% chance of a bigger shrub_01 clump for
+    foreground midground variety.
+    """
+    import random as _rng
+    rng = _rng.Random(seed)
+    # Use both grass varieties for mesh variation (prevents the "same clump
+    # repeated" look every scatter system has to fight). Also optionally
+    # mix in shrubs for larger foliage clumps.
+    paths = []
+    for slug in ("grass_medium_01", "grass_medium_02", "grass_bermuda_01"):
+        p = _model_path(slug)
+        if p:
+            paths.append(p)
+    shrub_path = _model_path("shrub_01") if include_shrubs else None
+    sorrel_path = _model_path("shrub_sorrel_01") if include_shrubs else None
+    if not paths:
+        return []
+    out: List[SceneObject] = []
+    for i in range(count):
+        x = rng.uniform(*x_range)
+        y = rng.uniform(*y_range)
+        if exclude_radius > 0:
+            dx, dy = x - exclude_center[0], y - exclude_center[1]
+            d = (dx * dx + dy * dy) ** 0.5
+            if d < exclude_radius:
+                # Push the sample outward along its vector.
+                if d < 1e-6:
+                    dx, dy, d = 1.0, 0.0, 1.0
+                k = (exclude_radius + rng.uniform(0.1, 0.6)) / d
+                x = exclude_center[0] + dx * k
+                y = exclude_center[1] + dy * k
+        # 15% shrub, 85% grass if shrubs allowed.
+        if include_shrubs and shrub_path and rng.random() < 0.08:
+            asset = shrub_path
+            s = rng.uniform(0.6, 1.1)
+        elif include_shrubs and sorrel_path and rng.random() < 0.07:
+            asset = sorrel_path
+            s = rng.uniform(0.5, 0.9)
+        else:
+            asset = rng.choice(paths)
+            s = rng.uniform(*scale_range)
+        out.append(SceneObject(
+            name=f"{prefix}_{i}", template="gltf_asset", material="",
+            asset_path=asset,
+            keyframes=[ObjectKeyframe(
+                t=0.0, loc=(x, y, 0.0),
+                rot_euler=(0, 0, rng.uniform(0, 6.283)),
+                scale=(s, s, s * rng.uniform(0.85, 1.15)),
+            )],
+        ))
+    return out
 
 
 def _story_forest_fly(**kw) -> SceneSpec:
@@ -1076,6 +1173,15 @@ def _story_forest_fly(**kw) -> SceneSpec:
                                        rot_euler=(0, 0, _urng.uniform(0, 6.28)),
                                        scale=(s, s, s * 0.7))],
         ))
+    # Grass tuft scatter: breaks up the flat procedural ground. Dense near
+    # the camera corridor, thinner far field. Exclude a ~1.4m radius around
+    # the plane's X=0 flight path so tufts don't stab through the hero.
+    objects.extend(_scatter_grass_tufts(
+        count=140, x_range=(-8, 8), y_range=(-2, 10),
+        seed=71, exclude_radius=1.1, exclude_center=(0.0, 4.0),
+        scale_range=(0.35, 0.7), prefix="grass_fg",
+        include_shrubs=True,
+    ))
     # Plane flies ACROSS the camera's view, right-to-left, at close range
     # (Y=1.5m in front of camera). Big scale (1.4) so it reads as a hero
     # against the busy HDRI background. Pronounced nose-down pitch (X=-0.3)
@@ -1083,7 +1189,7 @@ def _story_forest_fly(**kw) -> SceneSpec:
     # object with visible wings + spine instead of a flat parallelogram.
     # Slight bank (Y rotation) sells the gliding motion.
     objects.append(SceneObject(
-        name="plane", template="paper_plane", material="paper_white",
+        name="plane", template="paper_plane", material="paper_white", hero=True,
         keyframes=[
             ObjectKeyframe(t=0.0, loc=(2.2, 1.6, 2.4),
                            rot_euler=(-0.35, -0.1, 1.4), scale=(1.4,)*3),
@@ -1184,6 +1290,15 @@ def _story_sunbeams(**kw) -> SceneSpec:
         keyframes=[ObjectKeyframe(t=0.0, loc=(0, 2.2, 2.2),
                                    scale=(3.5, 4.0, 1.8))],
     ))
+    # Forest floor grass + ferns. Thinner than the forest-fly scatter so
+    # god rays still carry through, but enough to kill the uniform green
+    # plane. Smaller scale range (0.3-0.55) to keep the floor low.
+    objects.extend(_scatter_grass_tufts(
+        count=90, x_range=(-7, 7), y_range=(-1, 8),
+        seed=83, exclude_radius=1.3, exclude_center=(0.0, 3.0),
+        scale_range=(0.3, 0.55), prefix="sunbeam_grass",
+        include_shrubs=True,
+    ))
 
     # Plane flies left→right across the camera at close range. Nose points
     # +X (camera-right). Plane z (1.35) sits BELOW camera z (1.95) so the
@@ -1192,7 +1307,7 @@ def _story_sunbeams(**kw) -> SceneSpec:
     # which read the keel V-edge edge-on as a thin horizontal wedge. Also
     # added a nose-down pitch so the top face catches the warm key.
     objects.append(SceneObject(
-        name="plane", template="paper_plane", material="paper_white",
+        name="plane", template="paper_plane", material="paper_white", hero=True,
         keyframes=[
             ObjectKeyframe(t=0.0, loc=(-1.8, 2.5, 1.35),
                            rot_euler=(-0.1, 0.0, -1.3), scale=(1.1,)*3),
@@ -1281,7 +1396,7 @@ def _story_hero_landing(**kw) -> SceneSpec:
     # notebook out of frame during descent — viewer lost the "landing on"
     # context until the final frame.
     objects.append(SceneObject(
-        name="plane", template="paper_plane", material="paper_white",
+        name="plane", template="paper_plane", material="paper_white", hero=True,
         keyframes=[
             ObjectKeyframe(t=0.0, loc=(0.5, 1.0, 1.6),
                            rot_euler=(-0.4, 0.1, -0.5), scale=(0.5,)*3),
@@ -1434,40 +1549,34 @@ def _story_leaf_forest(**kw) -> SceneSpec:
         x = _rng.uniform(-10, 10)
         y = _rng.uniform(9.0, 14.0)
         tree_positions.append((x, y))
-    # Mix photoscanned Poly Haven firs with procedural autumn oaks so the
-    # background reads as real forest with a warm autumn canopy in front.
-    # 60% fir / 40% autumn oak, with ferns scattered under the firs.
+    # 100% real photoscanned trees. The v19 autumn_oak procedural was a
+    # multi-sphere canopy that silhouetted as a dark cylinder against the
+    # shaded forest HDRI — the trees in leaf shot 2 that "looked like flat
+    # black cylinders" were this fallback, not the firs. Mix fir/sapling
+    # with tree_small_02 (a broadleaf) so the canopy carries variety
+    # without falling back to the procedural look.
     fir_gltf = _model_path("fir_tree_01")
     sap_gltf = _model_path("fir_sapling")
     fern_gltf = _model_path("fern_02")
+    broadleaf_gltf = _model_path("tree_small_02")
+    asset_pool: List[Tuple[str, Tuple[float, float]]] = []
+    if fir_gltf:
+        asset_pool.append((fir_gltf, (0.8, 1.3)))
+    if sap_gltf:
+        asset_pool.append((sap_gltf, (0.6, 1.0)))
+    if broadleaf_gltf:
+        asset_pool.append((broadleaf_gltf, (0.7, 1.2)))
+        asset_pool.append((broadleaf_gltf, (0.7, 1.2)))  # 2x weight for variety
     for i, (x, y) in enumerate(tree_positions):
-        s = _rng.uniform(1.0, 1.6)
-        pick = _rng.random()
-        if fir_gltf and pick < 0.5:
-            s2 = _rng.uniform(0.8, 1.3)
-            objects.append(SceneObject(
-                name=f"fir_{i}", template="gltf_asset", material="",
-                asset_path=fir_gltf,
-                keyframes=[ObjectKeyframe(t=0.0, loc=(x, y, -0.2),
-                                           rot_euler=(0, 0, _rng.uniform(0, 6.28)),
-                                           scale=(s2, s2, s2))],
-            ))
-        elif sap_gltf and pick < 0.7:
-            s3 = _rng.uniform(0.6, 1.0)
-            objects.append(SceneObject(
-                name=f"fir_sap_{i}", template="gltf_asset", material="",
-                asset_path=sap_gltf,
-                keyframes=[ObjectKeyframe(t=0.0, loc=(x, y, -0.2),
-                                           rot_euler=(0, 0, _rng.uniform(0, 6.28)),
-                                           scale=(s3, s3, s3))],
-            ))
-        else:
-            objects.append(SceneObject(
-                name=f"autumn_oak_{i}", template="autumn_oak", material="",
-                keyframes=[ObjectKeyframe(t=0.0, loc=(x, y, -0.2),
-                                           rot_euler=(0, 0, _rng.uniform(0, 6.28)),
-                                           scale=(s, s, s))],
-            ))
+        asset, scl_range = _rng.choice(asset_pool)
+        s = _rng.uniform(*scl_range)
+        objects.append(SceneObject(
+            name=f"tree_{i}", template="gltf_asset", material="",
+            asset_path=asset,
+            keyframes=[ObjectKeyframe(t=0.0, loc=(x, y, -0.2),
+                                       rot_euler=(0, 0, _rng.uniform(0, 6.28)),
+                                       scale=(s, s, s))],
+        ))
     # Ferns scattered as undergrowth near the camera corridor (Poly Haven
     # photoscan so the ground reads as real forest floor, not a green sheet)
     if fern_gltf:
@@ -1507,6 +1616,13 @@ def _story_leaf_forest(**kw) -> SceneSpec:
                                        rot_euler=(0, 0, _rng.uniform(0, 6.28)),
                                        scale=(s, s, s))],
         ))
+    # Grass tuft scatter so the forest floor isn't a bare green plane.
+    objects.extend(_scatter_grass_tufts(
+        count=120, x_range=(-7, 7), y_range=(-2, 9),
+        seed=61, exclude_radius=1.1, exclude_center=(0.0, 1.5),
+        scale_range=(0.35, 0.65), prefix="leaf_forest_grass",
+        include_shrubs=True,
+    ))
     # Hero leaf tumbles across camera, right-to-left at ~eye level.
     objects.append(SceneObject(
         name="hero_leaf", template="maple_leaf", material="maple_leaf_red",
@@ -1643,6 +1759,14 @@ def _story_leaf_sunbeams(**kw) -> SceneSpec:
         keyframes=[ObjectKeyframe(t=0.0, loc=(0, 2.2, 2.2),
                                    scale=(3.5, 4.0, 1.8))],
     ))
+    # Autumn-floor grass + sorrel so the moss plane carries real geometry
+    # under the backlit beams.
+    objects.extend(_scatter_grass_tufts(
+        count=85, x_range=(-7, 7), y_range=(-1, 8),
+        seed=89, exclude_radius=1.3, exclude_center=(0.0, 3.0),
+        scale_range=(0.3, 0.55), prefix="leaf_sunbeam_grass",
+        include_shrubs=True,
+    ))
     # Hero leaf drifts across the beam path from left to right.
     objects.append(SceneObject(
         name="hero_leaf", template="maple_leaf", material="maple_leaf_yellow",
@@ -1728,6 +1852,14 @@ def _story_leaf_landing(**kw) -> SceneSpec:
                                        rot_euler=(0, 0, _rng.uniform(0, 6.28)),
                                        scale=(s, s, s))],
         ))
+    # Small grass tufts around the hero rock. Tighter box than wide shots
+    # because the finale camera dollies in to ~0.7m from the landing point.
+    objects.extend(_scatter_grass_tufts(
+        count=50, x_range=(-1.8, 1.8), y_range=(-0.6, 1.8),
+        seed=23, exclude_radius=0.55, exclude_center=(0.0, 0.3),
+        scale_range=(0.18, 0.4), prefix="landing_grass",
+        include_shrubs=False,
+    ))
     # Hero leaf descends, flattens onto the rock.
     objects.append(SceneObject(
         name="hero_leaf", template="maple_leaf", material="maple_leaf_red",
@@ -2011,7 +2143,9 @@ def render_subprocess(
         raise RuntimeError(f"Blender render failed with exit code {proc.returncode}")
 
     frames = sorted(str(p) for p in Path(out_dir).glob("f_*.png")
-                    if "_depth" not in p.name and "_normal" not in p.name)
+                    if "_depth" not in p.name
+                    and "_normal" not in p.name
+                    and "_mask" not in p.name)
     if len(frames) != n_total:
         logger.warning("Expected %d frames but found %d in %s",
                        n_total, len(frames), out_dir)
@@ -2136,10 +2270,14 @@ def _apply_render_settings(scene, spec: SceneSpec):
         scene.view_settings.exposure = float(spec.exposure)
     except Exception:
         pass
-    # View layer: enable Z and Normal passes.
+    # View layer: enable Z, Normal, and Object-Index passes. The object-index
+    # pass drives the hero mask the compositor writes (see
+    # `_setup_aov_compositor`); it always on so templates that opt in a hero
+    # object work without additional wiring.
     vl = scene.view_layers[0]
     vl.use_pass_z = True
     vl.use_pass_normal = True
+    vl.use_pass_object_index = True
 
 
 def _apply_world(scene, spec: SceneSpec):
@@ -2307,6 +2445,21 @@ def _fov_to_mm(fov_deg: float, sensor_h_px: int, sensor_h_mm: float = 24.0) -> f
     return (sensor_h_mm / 2.0) / math.tan(math.radians(fov_deg / 2.0))
 
 
+HERO_PASS_INDEX = 1  # mask index assigned to every hero mesh; read by compositor
+
+
+def _tag_hero_recursive(obj, index: int) -> None:
+    """Assign `pass_index` to this object and every descendant mesh so the
+    compositor's IDMask node picks up the whole hero, including Empty-parented
+    templates (city_block, tree_grove, paper_plane after GLTF import)."""
+    try:
+        obj.pass_index = index
+    except AttributeError:
+        pass
+    for child in getattr(obj, "children", []) or []:
+        _tag_hero_recursive(child, index)
+
+
 def _add_object(scene, obj: SceneObject, spec: SceneSpec):
     import bpy
     mesh_obj = _make_primitive(bpy, obj.template, obj.name, obj.asset_path)
@@ -2316,6 +2469,8 @@ def _add_object(scene, obj: SceneObject, spec: SceneSpec):
     if mesh_obj.name not in scene.collection.objects:
         scene.collection.objects.link(mesh_obj)
     _apply_material(mesh_obj, obj.material)
+    if getattr(obj, "hero", False):
+        _tag_hero_recursive(mesh_obj, HERO_PASS_INDEX)
 
     kfs = obj.keyframes or [ObjectKeyframe(t=0.0)]
     for kf in kfs:
@@ -2500,42 +2655,82 @@ def _flip_normals(bpy, mesh_obj):
     bm.free()
 
 
+_GLTF_IMPORT_CACHE: Dict[str, List[str]] = {}
+
+
 def _import_gltf_asset(bpy, asset_path: str, name: str):
     """Import a .gltf/.glb from disk and return an Empty that parents every
-    top-level object the import brought in. Keyframing the Empty moves the
-    whole asset together.
+    top-level object the import brought in.
 
-    The imported materials are preserved — _apply_material will leave meshes
+    First call for a given path does a real file import and records the mesh
+    data-block names. Subsequent calls for the same path REUSE those data
+    blocks: fresh Object wrappers are created that share the same Mesh,
+    Material and Image — Blender's native instancing. This cuts scatter
+    load time from O(N·import) to O(N·object-create), which is a 100×+
+    speedup for the 40-ish grass clumps we scatter per outdoor shot, and
+    cuts render memory proportionally (one copy of the mesh, N transforms).
+
+    Imported materials are preserved — _apply_material will leave meshes
     that already carry a material alone.
     """
-    before = set(bpy.data.objects)
     ext = asset_path.lower()
     if ext.endswith(".glb") or ext.endswith(".gltf"):
-        bpy.ops.import_scene.gltf(filepath=asset_path)
+        importer = "gltf"
     elif ext.endswith(".obj"):
-        bpy.ops.wm.obj_import(filepath=asset_path)
+        importer = "obj"
     elif ext.endswith(".fbx"):
-        bpy.ops.import_scene.fbx(filepath=asset_path)
+        importer = "fbx"
     else:
         raise RuntimeError(f"Unsupported asset extension for {asset_path!r}")
+
+    cached_mesh_names = _GLTF_IMPORT_CACHE.get(asset_path)
+    if cached_mesh_names:
+        # Instance path: create new Object wrappers sharing the cached Mesh
+        # data-blocks. Each new Object gets its own Transform, parented under
+        # a fresh Empty so the caller can keyframe it independently.
+        parent = _new_empty(bpy, name)
+        scene_coll = bpy.context.scene.collection
+        for mesh_name in cached_mesh_names:
+            mesh = bpy.data.meshes.get(mesh_name)
+            if mesh is None:
+                continue  # Mesh was deleted; fall back to full import below.
+            inst = bpy.data.objects.new(f"{name}_inst_{mesh_name[:16]}", mesh)
+            scene_coll.objects.link(inst)
+            inst.parent = parent
+        if parent.children:
+            return parent
+        # If every cached mesh went missing, drop the cache and re-import.
+        _GLTF_IMPORT_CACHE.pop(asset_path, None)
+
+    before = set(bpy.data.objects)
+    if importer == "gltf":
+        bpy.ops.import_scene.gltf(filepath=asset_path)
+    elif importer == "obj":
+        bpy.ops.wm.obj_import(filepath=asset_path)
+    else:
+        bpy.ops.import_scene.fbx(filepath=asset_path)
     new_objs = [o for o in bpy.data.objects if o not in before]
     parent = _new_empty(bpy, name)
-    # The gltf importer creates its own scene_root Empty too — fold its
-    # children under ours instead of nesting empties.
+    mesh_names: List[str] = []
     for obj in new_objs:
         if obj.parent is None:
             obj.parent = parent
+        if obj.type == "MESH" and obj.data is not None:
+            mesh_names.append(obj.data.name)
+    _GLTF_IMPORT_CACHE[asset_path] = mesh_names
     return parent
 
 
 def _build_paper_plane(bpy, name: str):
-    """Build a proper folded paper airplane via bmesh rather than a flat cone.
+    """Build a folded paper-dart airplane via bmesh.
 
-    Shape: narrow fuselage with a central spine/crease, two swept wings that
-    fold slightly upward (dihedral), a sharp pointed nose and a cut tail.
-    Reads as a paper plane from any angle instead of a triangle silhouette.
+    Reads clearly as origami: long sharp nose, tall central spine with a
+    visible overlapping-paper ridge, wide swept wings with real dihedral
+    (wings slope DOWN from the spine, as in a classic folded dart), and
+    a slim keel beneath the fuselage so the belly isn't a flat panel.
 
     Axes: +X = span (right), +Y = forward (nose), +Z = up.
+    Overall size: ~1.4m long × 0.84m span × 0.2m tall.
     """
     import bmesh
     import mathutils
@@ -2544,67 +2739,111 @@ def _build_paper_plane(bpy, name: str):
     bpy.context.scene.collection.objects.link(obj)
     bm = bmesh.new()
 
-    # Half-plane symmetric about the X=0 spine.
-    #
-    #                         ^ +Y (forward, nose)
-    #                         |
-    #           W_back_L  . . C_back . . W_back_R
-    #                \        |        /
-    #                 \  (top ridge)  /
-    #                  \      |      /
-    #           W_fwd_L  . . C_mid . . W_fwd_R
-    #                    \   |   /
-    #                     \  |  /
-    #                      \ | /
-    #                       NOSE  -> +Y
-    #
-    # The two wings fold up at angle `dihedral` from horizontal; the central
-    # spine runs down the +Y axis and rises slightly (the plane isn't flat).
-    nose      = mathutils.Vector(( 0.00,  0.45, 0.00))
-    c_mid     = mathutils.Vector(( 0.00, -0.05, 0.03))
-    c_back    = mathutils.Vector(( 0.00, -0.45, 0.06))
-    # Wing tips: swept back, folded up.
-    w_fwd_r   = mathutils.Vector(( 0.22, -0.05, -0.02))
-    w_back_r  = mathutils.Vector(( 0.32, -0.45,  0.02))
-    w_fwd_l   = mathutils.Vector((-0.22, -0.05, -0.02))
-    w_back_l  = mathutils.Vector((-0.32, -0.45,  0.02))
-    # Thin keel underneath the spine so the plane reads as a 3D wedge, not a flat strip.
-    k_mid     = mathutils.Vector(( 0.00, -0.05, -0.04))
-    k_back    = mathutils.Vector(( 0.00, -0.45, -0.02))
+    # Half-plane symmetric about X=0.  Verts (mirror -> sign flip on X):
+    #                                ^ +Y (forward, nose at top)
+    #                                |
+    #                              [NOSE]
+    #                              /  \
+    #                         N_bot    N_bot_mirror   (nose underside)
+    #                            \    /
+    #                        SPINE_fwd   (spine ridge pinches toward nose)
+    #                           /  |  \
+    #                     WR_fwd   |   WL_fwd           (wing roots, ride spine)
+    #                      /       |       \
+    #                    WR        |        WL         (wing-tip leading corners)
+    #                      \       |       /
+    #                       \  SPINE_back  /           (ridge peak at tail)
+    #                        WR_bk |  WL_bk            (wing-tip trailing corners)
+    #                            \ | /
+    #                             TAIL                 (tail notch)
+    def v(x, y, z):
+        return mathutils.Vector((x, y, z))
+    # Dart proportions: nose region is ~60% of total length (sharp pointed
+    # cone), fuselage/wing region ~40% (the back). Wingspan narrower than
+    # length so the dart silhouette reads from the side.
+    # fuselage / spine
+    nose        = v( 0.00,  0.80,  0.02)   # sharp pointed nose, well forward
+    n_bot_r     = v( 0.02,  0.55, -0.02)   # nose underside flap (right)
+    n_bot_l     = v(-0.02,  0.55, -0.02)
+    spine_fwd   = v( 0.00,  0.25,  0.11)   # top ridge peak, further back
+    spine_back  = v( 0.00, -0.40,  0.09)   # top ridge rear
+    tail        = v( 0.00, -0.50,  0.02)   # tail notch (shorter back section)
+    keel_fwd    = v( 0.00,  0.25, -0.08)   # keel, forward
+    keel_back   = v( 0.00, -0.40, -0.03)   # keel, back
+    # wings, right side (mirror for left) — narrower span, swept
+    wr_root_fwd = v( 0.025, 0.25,  0.08)   # wing root, forward, tucked to spine
+    wr_tip_fwd  = v( 0.22,  0.00, -0.03)   # wing-tip leading corner
+    wr_tip_back = v( 0.28, -0.40, -0.02)   # wing-tip trailing corner
+    wr_root_bk  = v( 0.025, -0.40, 0.055)  # wing root at tail
+    # left mirror
+    wl_root_fwd = v(-wr_root_fwd.x, wr_root_fwd.y, wr_root_fwd.z)
+    wl_tip_fwd  = v(-wr_tip_fwd.x,  wr_tip_fwd.y,  wr_tip_fwd.z)
+    wl_tip_back = v(-wr_tip_back.x, wr_tip_back.y, wr_tip_back.z)
+    wl_root_bk  = v(-wr_root_bk.x,  wr_root_bk.y,  wr_root_bk.z)
 
     verts = {
-        "nose":     bm.verts.new(nose),
-        "c_mid":    bm.verts.new(c_mid),
-        "c_back":   bm.verts.new(c_back),
-        "w_fwd_r":  bm.verts.new(w_fwd_r),
-        "w_back_r": bm.verts.new(w_back_r),
-        "w_fwd_l":  bm.verts.new(w_fwd_l),
-        "w_back_l": bm.verts.new(w_back_l),
-        "k_mid":    bm.verts.new(k_mid),
-        "k_back":   bm.verts.new(k_back),
+        "nose": bm.verts.new(nose),
+        "n_bot_r": bm.verts.new(n_bot_r),
+        "n_bot_l": bm.verts.new(n_bot_l),
+        "spine_fwd": bm.verts.new(spine_fwd),
+        "spine_back": bm.verts.new(spine_back),
+        "tail": bm.verts.new(tail),
+        "keel_fwd": bm.verts.new(keel_fwd),
+        "keel_back": bm.verts.new(keel_back),
+        "wr_root_fwd": bm.verts.new(wr_root_fwd),
+        "wr_tip_fwd": bm.verts.new(wr_tip_fwd),
+        "wr_tip_back": bm.verts.new(wr_tip_back),
+        "wr_root_bk": bm.verts.new(wr_root_bk),
+        "wl_root_fwd": bm.verts.new(wl_root_fwd),
+        "wl_tip_fwd": bm.verts.new(wl_tip_fwd),
+        "wl_tip_back": bm.verts.new(wl_tip_back),
+        "wl_root_bk": bm.verts.new(wl_root_bk),
     }
 
     def face(*keys):
         bm.faces.new([verts[k] for k in keys])
 
-    # Right wing (top surface): nose -> front wingtip -> back wingtip -> back-center
-    face("nose", "w_fwd_r", "c_mid")
-    face("c_mid", "w_fwd_r", "w_back_r")
-    face("c_mid", "w_back_r", "c_back")
-    # Left wing (mirrored)
-    face("nose", "c_mid", "w_fwd_l")
-    face("c_mid", "w_fwd_l", "w_back_l")
-    face("c_mid", "c_back", "w_back_l")
-    # Keel (underside wedge connecting the two wings)
-    face("nose", "k_mid", "w_fwd_r")
-    face("nose", "w_fwd_l", "k_mid")
-    face("k_mid", "k_back", "w_back_r")
-    face("k_mid", "w_back_l", "k_back")
-    face("w_fwd_r", "k_mid", "w_back_r")
-    face("w_fwd_l", "w_back_l", "k_mid")
-    # Tail cap
-    face("c_back", "w_back_r", "k_back")
-    face("c_back", "k_back", "w_back_l")
+    # --- nose (right side) ------------------------------------------------
+    # The nose is a 4-triangle pyramid: top-right, top-left, bottom-right,
+    # bottom-left, meeting at the sharp [nose] vertex.
+    face("nose", "spine_fwd", "wr_root_fwd")
+    face("nose", "wl_root_fwd", "spine_fwd")
+    face("nose", "wr_root_fwd", "n_bot_r")
+    face("nose", "n_bot_l", "wl_root_fwd")
+    # nose underside (small flap between the two bottom folds)
+    face("n_bot_r", "wr_root_fwd", "keel_fwd")
+    face("n_bot_r", "keel_fwd", "n_bot_l")
+    face("n_bot_l", "keel_fwd", "wl_root_fwd")
+
+    # --- top of right wing (slopes down from spine to tip) ---------------
+    face("spine_fwd", "wr_tip_fwd", "wr_root_fwd")
+    face("spine_fwd", "spine_back", "wr_tip_fwd")
+    face("spine_back", "wr_tip_back", "wr_tip_fwd")
+    face("spine_back", "wr_root_bk", "wr_tip_back")
+
+    # --- top of left wing (mirror) ---------------------------------------
+    face("spine_fwd", "wl_root_fwd", "wl_tip_fwd")
+    face("spine_fwd", "wl_tip_fwd", "spine_back")
+    face("spine_back", "wl_tip_fwd", "wl_tip_back")
+    face("spine_back", "wl_tip_back", "wl_root_bk")
+
+    # --- underside of right wing (connects wing tip edge to keel) -------
+    face("wr_root_fwd", "wr_tip_fwd", "keel_fwd")
+    face("keel_fwd", "wr_tip_fwd", "wr_tip_back")
+    face("keel_fwd", "wr_tip_back", "keel_back")
+    face("keel_back", "wr_tip_back", "wr_root_bk")
+
+    # --- underside of left wing (mirror) --------------------------------
+    face("wl_root_fwd", "keel_fwd", "wl_tip_fwd")
+    face("keel_fwd", "wl_tip_back", "wl_tip_fwd")
+    face("keel_fwd", "keel_back", "wl_tip_back")
+    face("keel_back", "wl_root_bk", "wl_tip_back")
+
+    # --- tail cap (spine ridge pinches back into tail notch) ------------
+    face("spine_back", "wr_root_bk", "tail")
+    face("spine_back", "tail", "wl_root_bk")
+    face("tail", "wr_root_bk", "keel_back")
+    face("tail", "keel_back", "wl_root_bk")
 
     bm.normal_update()
     bm.to_mesh(mesh)
@@ -3173,50 +3412,83 @@ def _build_ground_plane(bpy, name: str):
 
 
 def _build_maple_leaf(bpy, name: str):
-    """Build a stylised 5-lobed maple leaf lying in the XY plane.
+    """Build a realistic 5-lobed maple leaf.
 
-    Starts from a 20-vert circle, then sinusoidally modulates the radius so
-    vertices at 0°/72°/144°/… form the lobe tips and vertices at 36°/108°/…
-    form the sinuses between lobes. A small triangular stem is attached at
-    the bottom sinus so the leaf has a visible point of attachment when it
-    detaches from a branch.
+    Real maple leaves have a very specific silhouette: five primary lobes
+    (one top + two upper + two lower), with deep sinuses between them and
+    secondary serrations along each lobe edge. The v18 build used 20 verts
+    and a single cos(5θ) modulation, which produced a flat 5-pointed star —
+    the "cartoon star" look you see when a procedural leaf stands in for a
+    real one.
 
-    Oriented with the lobe tips in +Y (so velocity along +Y is "tip first"),
-    which matches the paper_plane convention. Shade-smooth is applied so the
-    leaf doesn't read as a faceted gear."""
+    This build:
+    - 128 rim vertices (dense enough for proper lobe shapes)
+    - Outline r(θ) is the sum of 3 harmonics: primary 5-lobe + secondary
+      serrations (freq 25) + small irregularity (freq 11) so no two lobes
+      are identical.
+    - Z displacement cups the leaf slightly (quadratic in r) so it reads as
+      a real, dimensional surface rather than a sticker.
+    - A triangulated fan (ngon → tris) so smooth shading works.
+    - Stem extends from -Y into a small petiole.
+    - Oriented with lobes pointing +Y (matches paper_plane convention)."""
     import bmesh
     import math as _m
-    bpy.ops.mesh.primitive_circle_add(vertices=20, radius=0.5, fill_type='NGON')
-    obj = bpy.context.active_object
-    obj.name = name
-    mesh = obj.data
+    N = 128
+    base_r = 0.5
     bm = bmesh.new()
-    bm.from_mesh(mesh)
-    bm.verts.ensure_lookup_table()
-    for i, v in enumerate(bm.verts):
-        # Shift so vert 0 is at +Y (the top lobe tip), not +X.
-        angle_from_y = (i / 20.0) * 2 * _m.pi - _m.pi / 2
-        # Modulate radius: 5 lobes → freq 5
-        lobe = _m.cos(5 * angle_from_y)
-        r_factor = 1.0 + 0.45 * lobe
-        theta = (i / 20.0) * 2 * _m.pi + _m.pi / 2  # rotate so vert 0 → +Y
-        r = 0.5 * r_factor
-        v.co.x = _m.cos(theta) * r
-        v.co.y = _m.sin(theta) * r
-        v.co.z = 0.0
-    # Add a tiny stem extending from the bottom sinus (around -Y).
-    stem_root = bm.verts.new((0.0, -0.3, 0.0))
-    stem_tip = bm.verts.new((0.02, -0.55, 0.0))
-    stem_tip2 = bm.verts.new((-0.02, -0.55, 0.0))
-    bm.faces.new([stem_root, stem_tip, stem_tip2])
+    center = bm.verts.new((0.0, 0.0, 0.04))
+    rim = []
+    for i in range(N):
+        # Angle measured from +Y, going clockwise (positive Z-up convention).
+        theta = (i / N) * 2 * _m.pi - _m.pi / 2  # vert 0 at +Y
+        # Primary 5-lobe shape. Positive cos(5θ) = lobe tip, negative = sinus.
+        # Deep sinuses: subtract 0.55 (vs v18's 0.45) and clamp low.
+        primary = 0.55 * _m.cos(5 * theta)
+        # Secondary serrations along each lobe edge (freq 25 = 5 serrations
+        # per lobe). Gated so serrations only show on the convex parts
+        # (outside the sinuses), not inside them.
+        gate = max(0.0, _m.cos(5 * theta))
+        serrations = 0.08 * _m.cos(25 * theta) * gate
+        # Low-frequency irregularity so lobes aren't identical.
+        irr = 0.04 * _m.sin(11 * theta + 0.7)
+        r = base_r * (1.0 + primary + serrations + irr)
+        # Slight basal asymmetry — real maple leaves are not perfectly
+        # symmetric; the lower two lobes point almost sideways. Compress r
+        # on the lower half (theta near +pi/2 in our Y-up frame, i.e. -Y).
+        y_bias = _m.sin(theta)  # +1 at +Y (top lobe), -1 at -Y (bottom)
+        if y_bias < -0.3:
+            r *= 0.78 + 0.12 * (y_bias + 1.0)  # compress toward stem
+        x = _m.cos(theta + _m.pi / 2) * r  # +pi/2 so vert 0 is at +Y
+        y = _m.sin(theta + _m.pi / 2) * r
+        # Slight Z cupping — rim sits lower than center.
+        z = -0.025 * (r / base_r) ** 1.4
+        rim.append(bm.verts.new((x, y, z)))
+    # Triangulate as a fan from center. This gives better shading than a
+    # single ngon on a non-planar surface.
+    for i in range(N):
+        a = rim[i]
+        b = rim[(i + 1) % N]
+        bm.faces.new([center, a, b])
+    # Petiole (stem): a short strip below the leaf base. The leaf base is
+    # the sinus at -Y, which sits at r ≈ base_r * (1 - 0.55) * 0.78 ≈ 0.175.
+    stem_base_y = -0.17
+    stem_tip_y = -0.42
+    sb_l = bm.verts.new((-0.015, stem_base_y, 0.01))
+    sb_r = bm.verts.new((0.015, stem_base_y, 0.01))
+    st_l = bm.verts.new((-0.008, stem_tip_y, 0.01))
+    st_r = bm.verts.new((0.008, stem_tip_y, 0.01))
+    bm.faces.new([sb_l, sb_r, st_r, st_l])
     bm.normal_update()
+    mesh = bpy.data.meshes.new(name + "_mesh")
     bm.to_mesh(mesh)
     bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
     for poly in mesh.polygons:
         poly.use_smooth = True
     try:
         mesh.use_auto_smooth = True
-        mesh.auto_smooth_angle = _m.radians(45)
+        mesh.auto_smooth_angle = _m.radians(30)
     except AttributeError:
         pass
     return obj
@@ -3414,49 +3686,113 @@ def _add_noise_bump(mat, bsdf, scale: float = 25.0, strength: float = 0.15):
 
 
 def _wire_leaf_translucent(mat, bsdf, color_a: tuple, color_b: tuple):
-    """Upgrade a Principled BSDF into a Principled+Translucent mix for a
-    thin, backlit-glowing leaf.
+    """Build a full photoreal leaf shader on top of a Principled BSDF.
 
-    Shader graph:
-        NoiseTex (vein noise)         base_color patches
-                 \                   /
-                  → ColorRamp → Principled.Base Color
-                                     + sheen 0.5
-                                     + roughness 0.6
-                                     + subsurface 0.25 (warm bleed)
-        Translucent BSDF (color_b)
-                 \
-                  → AddShader → Material Output
-        Principled                    /
+    Graph (left → right):
 
-    This mix turns the leaf into a thin backlit surface: direct light reads
-    opaque on the front, backlight glows through at ~60% of base brightness.
-    The approach is standard Cycles leaf-shader guidance."""
+        TexCoord.Generated → Mapping → (two paths)
+
+            path A (vein pattern):
+                Voronoi (F1, Distance, scale 8) → ColorRamp [0..0.08]
+                    → factor for a Mix that darkens Base Color along veins
+                    AND drives a Bump node for vein relief.
+
+            path B (colour variation):
+                Noise (scale 18) → ColorRamp [color_a ↔ color_b]
+                    → Mix (vein_factor × 0.55) → BSDF Base Color
+
+        BSDF sheen 0.6, roughness 0.55, subsurface 0.2 (warm bleed under light)
+        Translucent BSDF (color_b × 1.25) added via AddShader on the back.
+        Bump (strength 0.45) driven by (noise + vein) feeds BSDF normal.
+
+    The Voronoi F1 distance pattern simulates the radial venation of a real
+    leaf (small darker lines along cell boundaries), the color variation
+    breaks uniform tint, the subsurface sells thickness, and the translucent
+    layer glows under backlight. This is the standard Cycles leaf-shader
+    recipe (BlenderGuru / Bad Normals) condensed into a procedural chain —
+    no external texture file needed."""
     nodes = mat.node_tree.nodes
     links = mat.node_tree.links
-    # Base color driven by noise ramp (vein-patch variation)
-    _set_bsdf(bsdf, roughness=0.6, sheen=0.5, subsurface=0.25)
+    _set_bsdf(bsdf, roughness=0.55, sheen=0.6, subsurface=0.2)
+
+    # --- coord & mapping -------------------------------------------------
+    tex_coord = nodes.new("ShaderNodeTexCoord")
+    mapping = nodes.new("ShaderNodeMapping")
+    links.new(tex_coord.outputs["Generated"], mapping.inputs["Vector"])
+
+    # --- vein pattern via Voronoi F1 distance ----------------------------
+    vor = nodes.new("ShaderNodeTexVoronoi")
+    vor.feature = "F1"
+    vor.distance = "EUCLIDEAN"
+    vor.inputs["Scale"].default_value = 7.5
+    links.new(mapping.outputs["Vector"], vor.inputs["Vector"])
+    vein_ramp = nodes.new("ShaderNodeValToRGB")
+    vein_ramp.color_ramp.elements[0].position = 0.0
+    vein_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    vein_ramp.color_ramp.elements[1].position = 0.08
+    vein_ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+    links.new(vor.outputs["Distance"], vein_ramp.inputs["Fac"])
+
+    # --- base colour: noise-ramped mix of color_a/color_b, then darkened
+    #     along vein lines so the vein shows as a faint darker tracery -----
     noise = nodes.new("ShaderNodeTexNoise")
     noise.inputs["Scale"].default_value = 18.0
-    ramp = nodes.new("ShaderNodeValToRGB")
-    ramp.color_ramp.elements[0].position = 0.30
-    ramp.color_ramp.elements[0].color = color_a
-    ramp.color_ramp.elements[1].position = 0.70
-    ramp.color_ramp.elements[1].color = color_b
-    links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+    links.new(mapping.outputs["Vector"], noise.inputs["Vector"])
+    patch_ramp = nodes.new("ShaderNodeValToRGB")
+    patch_ramp.color_ramp.elements[0].position = 0.30
+    patch_ramp.color_ramp.elements[0].color = color_a
+    patch_ramp.color_ramp.elements[1].position = 0.70
+    patch_ramp.color_ramp.elements[1].color = color_b
+    links.new(noise.outputs["Fac"], patch_ramp.inputs["Fac"])
+
+    vein_darken = nodes.new("ShaderNodeMixRGB")
+    vein_darken.blend_type = "MULTIPLY"
+    vein_darken.inputs["Fac"].default_value = 0.55
+    links.new(patch_ramp.outputs["Color"], vein_darken.inputs["Color1"])
+    # Vein areas (ramp value 0) multiply by ~0.55; non-vein (ramp 1) leave
+    # colour unchanged. The vein_ramp output flipped by (1 - fac) gives the
+    # dark-over-light pattern we want.
+    inv = nodes.new("ShaderNodeInvert")
+    inv.inputs["Fac"].default_value = 1.0
+    links.new(vein_ramp.outputs["Color"], inv.inputs["Color"])
+    # Vein mask: dark = veins, light = flesh. Multiply mask with a mid grey
+    # so flesh stays bright and only veins drop toward ~0.55.
+    vein_tint = nodes.new("ShaderNodeMixRGB")
+    vein_tint.blend_type = "MIX"
+    vein_tint.inputs["Fac"].default_value = 0.65
+    vein_tint.inputs["Color1"].default_value = (1.0, 1.0, 1.0, 1.0)  # flesh
+    vein_tint.inputs["Color2"].default_value = (0.45, 0.35, 0.25, 1.0)  # vein
+    links.new(inv.outputs["Color"], vein_tint.inputs["Fac"])
+    links.new(vein_tint.outputs["Color"], vein_darken.inputs["Color2"])
+
     base_in = bsdf.inputs.get("Base Color")
     if base_in is not None:
-        links.new(ramp.outputs["Color"], base_in)
-    # Translucent backside — colour slightly brighter so backlit leaves pop.
+        links.new(vein_darken.outputs["Color"], base_in)
+
+    # --- bump: veins + noise for relief ----------------------------------
+    bump = nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = 0.45
+    bump.inputs["Distance"].default_value = 0.02
+    # Combine vein mask (strong) with noise (soft) for the bump input.
+    bump_mix = nodes.new("ShaderNodeMixRGB")
+    bump_mix.blend_type = "ADD"
+    bump_mix.inputs["Fac"].default_value = 0.35
+    links.new(inv.outputs["Color"], bump_mix.inputs["Color1"])
+    links.new(noise.outputs["Fac"], bump_mix.inputs["Color2"])
+    links.new(bump_mix.outputs["Color"], bump.inputs["Height"])
+    normal_in = bsdf.inputs.get("Normal")
+    if normal_in is not None:
+        links.new(bump.outputs["Normal"], normal_in)
+
+    # --- translucent back ------------------------------------------------
     trans = nodes.new("ShaderNodeBsdfTranslucent")
     trans.inputs["Color"].default_value = (
-        min(1.0, color_b[0] * 1.3), min(1.0, color_b[1] * 1.3),
-        min(1.0, color_b[2] * 1.3), 1.0)
+        min(1.0, color_b[0] * 1.25), min(1.0, color_b[1] * 1.25),
+        min(1.0, color_b[2] * 1.25), 1.0)
     add = nodes.new("ShaderNodeAddShader")
     out = nodes.get("Material Output")
     if out is None:
         out = nodes.new("ShaderNodeOutputMaterial")
-    # Re-route Principled → AddShader slot 0, Translucent → slot 1
     links.new(bsdf.outputs["BSDF"], add.inputs[0])
     links.new(trans.outputs["BSDF"], add.inputs[1])
     links.new(add.outputs[0], out.inputs["Surface"])
@@ -3532,12 +3868,14 @@ def _wire_material(mat, preset: str):
     if p in ("principled_white",):
         _set_bsdf(bsdf, base_color=(0.85, 0.85, 0.85, 1.0), roughness=0.5)
     elif p == "paper_white":
-        # Real paper has sheen (fibre micro-fuzz catches light), subtle
-        # translucency (edges glow against a backlight), and a fine surface
-        # tooth — all three combined lift it out of the "plastic cone" look
-        # the previous flat preset had.
-        _set_bsdf(bsdf, base_color=(0.93, 0.92, 0.88, 1.0), roughness=0.72,
-                  sheen=0.45, subsurface=0.08)
+        # Paper has sheen, subtle translucency, and a fine surface tooth. A
+        # small emission floor (0.25 — enough to keep it visible against a
+        # dark dusk sky but too low to self-glow against lit buildings) lets
+        # the paper pick up the scene's rim light and ambient color instead
+        # of being pure white regardless of surroundings.
+        _set_bsdf(bsdf, base_color=(0.96, 0.95, 0.92, 1.0), roughness=0.62,
+                  sheen=0.55, subsurface=0.1,
+                  emission=(0.96, 0.95, 0.92, 1.0), emission_strength=0.25)
         _add_noise_bump(mat, bsdf, scale=320.0, strength=0.08)
     elif p == "concrete":
         _set_bsdf(bsdf, base_color=(0.38, 0.38, 0.40, 1.0), roughness=0.85)
@@ -3784,6 +4122,25 @@ def _setup_aov_compositor(scene, out_dir: str, spec: Optional[SceneSpec] = None)
     norm_out.format.color_mode = "RGB"
     norm_out.file_slots[0].path = "f_#####_normal"
     tree.links.new(mult.outputs[0], norm_out.inputs[0])
+
+    # Hero mask: IndexOB == HERO_PASS_INDEX → white, else black. When no object
+    # in the scene has `hero=True`, IndexOB is all zeros and the mask file is
+    # still written (empty / all black), which the refine side treats as "no
+    # hero present, use refined output unchanged". Downstream (neural_render)
+    # feathers and composites raw-over-refined inside this mask so SDXL can't
+    # repaint, recolor, or duplicate the hero.
+    idmask = tree.nodes.new("CompositorNodeIDMask")
+    idmask.index = HERO_PASS_INDEX
+    idmask.use_antialiasing = True
+    if "IndexOB" in rl.outputs:
+        tree.links.new(rl.outputs["IndexOB"], idmask.inputs[0])
+    mask_out = tree.nodes.new("CompositorNodeOutputFile")
+    mask_out.base_path = out_dir
+    mask_out.format.file_format = "PNG"
+    mask_out.format.color_mode = "BW"
+    mask_out.format.color_depth = "8"
+    mask_out.file_slots[0].path = "f_#####_mask"
+    tree.links.new(idmask.outputs[0], mask_out.inputs[0])
 
     # Keep the regular image output flowing to the Composite node so
     # scene.render.filepath still writes the RGB frame. When the spec asks

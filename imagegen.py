@@ -55,6 +55,7 @@ _controlnet_pipe = None            # StableDiffusionXLControlNetImg2ImgPipeline
 _controlnet_pipe_key: tuple = ()   # the (depth, canny, ...) tuple the pipe was built for
 _animatediff_cn_pipe = None        # AnimateDiffSDXLControlNetPipeline-equivalent
 _animatediff_adapter = None        # MotionAdapter
+_CV2_BROKEN = False                # set by _canny_from_rgb when cv2 fails once
 
 INSTRUCT_PIX2PIX_REPO = "timbrooks/instruct-pix2pix"
 SDXL_CN_HF = {
@@ -410,20 +411,35 @@ def _canny_from_rgb(rgb_pil: "PIL.Image.Image",
     """Compute a canny edge map on a PIL RGB image. Return PIL RGB (3ch).
 
     SDXL-canny-ControlNet expects a 3-channel RGB image where R=G=B=edges.
-    We fall back to PIL-only edge detection if OpenCV isn't importable
-    (older tests, CI without cv2).
-    """
+    Uses cv2 when importable, PIL+numpy Sobel fallback otherwise.
+
+    The cv2 import is guarded by a module-level "known-broken" flag because
+    some numpy 2.x + opencv-python combinations raise an AttributeError from
+    deep inside cv2's bootstrap (after partially loading into sys.modules).
+    When that happens the try/except here still fires, but we short-circuit
+    on subsequent calls to avoid the per-frame import cost."""
     import numpy as np
+    global _CV2_BROKEN
     arr = np.asarray(rgb_pil.convert("RGB"))
-    try:
-        import cv2  # type: ignore
-        gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-        edges = cv2.Canny(gray, low, high)
-    except Exception:
-        # PIL-only fallback: grayscale + Sobel-approximation.
+    edges = None
+    if not _CV2_BROKEN:
+        try:
+            import cv2  # type: ignore
+            gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+            edges = cv2.Canny(gray, low, high)
+        except (ImportError, AttributeError, Exception):
+            _CV2_BROKEN = True
+            edges = None
+    if edges is None:
+        # PIL + numpy Sobel fallback. Thresholds the gradient magnitude so
+        # the output looks canny-like (binary edges) rather than a smooth
+        # gradient — SDXL-canny-ControlNet is trained on binary edge maps.
         from PIL import ImageFilter
-        gray = rgb_pil.convert("L").filter(ImageFilter.FIND_EDGES)
-        edges = np.asarray(gray)
+        gray_pil = rgb_pil.convert("L").filter(ImageFilter.FIND_EDGES)
+        g = np.asarray(gray_pil).astype("float32")
+        # Binarize: pixels above `low` threshold → 255, else → 0. Mirrors
+        # cv2.Canny semantics closely enough for ControlNet conditioning.
+        edges = (g > float(low)).astype("uint8") * 255
     rgb_edges = np.stack([edges, edges, edges], axis=-1).astype("uint8")
     return PIL.Image.fromarray(rgb_edges)
 

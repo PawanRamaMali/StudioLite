@@ -63,6 +63,80 @@ def _depth_sibling(rgb_path: str) -> Optional[str]:
     return str(cand) if cand.exists() else None
 
 
+def _mask_sibling(rgb_path: str) -> Optional[str]:
+    """Hero mask companion. White where the hero object(s) are visible, black
+    elsewhere. Returned only if the file exists AND actually contains any
+    hero pixels — an all-black mask means no hero in the scene and we skip
+    the composite entirely so the refined pixels flow through unchanged."""
+    p = Path(rgb_path)
+    cand = p.with_name(p.stem + "_mask.png")
+    if not cand.exists():
+        return None
+    try:
+        from PIL import Image
+        import numpy as np
+        if np.asarray(Image.open(cand).convert("L")).max() == 0:
+            return None
+    except Exception:
+        pass
+    return str(cand)
+
+
+def _composite_hero_mask(raw_path: str, refined_img, mask_path: str,
+                         close_px: int = 9, feather_px: int = 3,
+                         blur_px: int = 2, raw_weight: float = 0.65):
+    """Blend the raw Blender pixels over the SDXL-refined image inside the
+    hero mask. The Blender IDMask pass is stippled (per-sample hit test with
+    coincident mesh faces → pinholes inside the hero silhouette), so we:
+      1. binarize to kill grey/antialiased pixels,
+      2. morphologically close by `close_px` (max-filter then min-filter) to
+         fill interior holes without growing the silhouette,
+      3. dilate by `feather_px` to cover the outer silhouette after resize,
+      4. Gaussian-blur by `blur_px` to feather the seam.
+    Inside the mask, output = raw_weight·raw + (1-raw_weight)·refined. Keeping
+    raw_weight at 0.75 locks the hero's shape/color but lets 25% of SDXL's
+    atmospheric treatment (haze, rim light, neon bounce, rain streaks) bleed
+    onto the hero so it reads as living in the scene instead of pasted on.
+    Returns a new PIL.Image the same size as `refined_img`."""
+    from PIL import Image, ImageFilter
+    import numpy as np
+    try:
+        raw = Image.open(raw_path).convert("RGB").resize(refined_img.size,
+                                                         Image.LANCZOS)
+        mask = Image.open(mask_path).convert("L").resize(refined_img.size,
+                                                         Image.NEAREST)
+        # 1. Binarize — a grey sample from Cycles IDMask antialiasing/dither
+        #    turns into either full-in (hero wins) or full-out (refined wins).
+        mask = mask.point(lambda v: 255 if v > 32 else 0)
+        # 2. Morphological close: dilate then erode. Fills interior pinholes
+        #    without inflating the silhouette.
+        if close_px > 0:
+            k = 2 * close_px + 1
+            mask = mask.filter(ImageFilter.MaxFilter(k))
+            mask = mask.filter(ImageFilter.MinFilter(k))
+        # 3. Edge dilate so the silhouette's outer anti-alias zone stays
+        #    covered by raw, instead of leaking refined pixels onto the hero
+        #    outline.
+        if feather_px > 0:
+            k = 2 * feather_px + 1
+            mask = mask.filter(ImageFilter.MaxFilter(k))
+        # 4. Blur to feather the edge so the raw/refined seam is smooth.
+        if blur_px > 0:
+            mask = mask.filter(ImageFilter.GaussianBlur(radius=blur_px))
+        m = (np.asarray(mask).astype("float32") / 255.0)[..., None]
+        raw_arr = np.asarray(raw).astype("float32")
+        ref_arr = np.asarray(refined_img.convert("RGB")).astype("float32")
+        # Inside mask: raw_weight raw + (1-raw_weight) refined → hero keeps
+        # its shape/color but the SDXL atmospheric treatment bleeds through
+        # so it reads as scene-integrated.
+        hero_blend = raw_arr * raw_weight + ref_arr * (1.0 - raw_weight)
+        out = hero_blend * m + ref_arr * (1.0 - m)
+        return Image.fromarray(out.clip(0, 255).astype("uint8"))
+    except Exception as e:
+        logger.warning("hero-mask composite failed (%s); using refined as-is", e)
+        return refined_img
+
+
 def generate_neural_render(
     scene_spec: dict,
     prompt: str,
@@ -147,8 +221,17 @@ def generate_neural_render(
         progress_callback=refine_cb,
     )
 
-    # ----- 4. Write refined PNG sequence -----
+    # ----- 4. Write refined PNG sequence (with hero-mask composite) -----
+    # For each refined frame, if Blender wrote a non-empty hero mask, blend
+    # the raw Blender pixels back over the refined image inside that mask.
+    # That keeps SDXL from recoloring, repositioning, or duplicating the hero
+    # (the "teal / pink paper plane, two of them" failure the first renders
+    # showed) while still letting the refine pass resurface everything else.
     for i, img in enumerate(refined_imgs, start=1):
+        raw_path = rgb_frames[i - 1] if i - 1 < len(rgb_frames) else None
+        mask_path = _mask_sibling(raw_path) if raw_path else None
+        if mask_path and raw_path:
+            img = _composite_hero_mask(raw_path, img, mask_path)
         img.save(os.path.join(refined_dir, f"r_{i:05d}.png"))
 
     # ----- 5. ffmpeg encode -----

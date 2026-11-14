@@ -536,6 +536,14 @@ def _tpl_paper_plane_city(**kw) -> SceneSpec:
         world_volume_density=0.012,
         world_volume_color=(0.75, 0.82, 1.0),
         cycles_samples=kw.get("cycles_samples", 48),
+        # DoF focus-pulls to the plane: plane stays sharp, city falls into
+        # bokeh. Zero render cost (ray-bending, not samples). Finally gives
+        # the hero visual priority instead of fighting every background edge
+        # for attention.
+        dof_focus_target="plane",
+        # AgX Punchy pushes shadows deeper and lifts neon saturation — the
+        # exact mood shift needed for rainy-dusk; free vs. Base Contrast.
+        look="AgX - Punchy",
     )
 
 

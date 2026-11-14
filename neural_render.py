@@ -126,6 +126,25 @@ def _composite_hero_mask(raw_path: str, refined_img, mask_path: str,
         m = (np.asarray(mask).astype("float32") / 255.0)[..., None]
         raw_arr = np.asarray(raw).astype("float32")
         ref_arr = np.asarray(refined_img.convert("RGB")).astype("float32")
+
+        # Env color bounce: sample the SDXL-refined pixels in a RING around
+        # the hero mask (dilated by 40 px, minus the hero itself), average
+        # the colour, and push the raw hero pixels 25% toward it. Kills the
+        # "cold white plane against warm orange street" mismatch that made
+        # the plane read as a sticker in v5–v12. Uses PIL max-filter so no
+        # scipy dependency.
+        bounce_ring = (mask.filter(ImageFilter.MaxFilter(81))
+                           .point(lambda v: 255 if v > 32 else 0))
+        hero_solid = mask.point(lambda v: 255 if v > 32 else 0)
+        ring = np.asarray(bounce_ring).astype("float32") / 255.0
+        hero_m = np.asarray(hero_solid).astype("float32") / 255.0
+        rim_mask = (ring > 0.5) & (hero_m < 0.5)
+        if rim_mask.sum() > 200 and hero_m.sum() > 200:
+            target = ref_arr[rim_mask].mean(axis=0)              # (3,)
+            current = raw_arr[hero_m > 0.5].mean(axis=0)         # (3,)
+            shift = (target - current) * 0.25                    # 25% pull
+            raw_arr = raw_arr + shift[None, None, :]
+
         # Inside mask: raw_weight raw + (1-raw_weight) refined → hero keeps
         # its shape/color but the SDXL atmospheric treatment bleeds through
         # so it reads as scene-integrated.

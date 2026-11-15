@@ -426,27 +426,22 @@ def _tpl_paper_plane_city(**kw) -> SceneSpec:
             template="paper_plane",
             material="paper_white",
             hero=True,
-            # Medium tracking shot: plane flies strongly LEFT→RIGHT across the
-            # whole frame at constant height. Nose points +X (rot_z = -π/2),
-            # with a slight nose-down pitch and a slight right-bank roll so a
-            # side-and-slightly-above camera catches the top wing surface —
-            # the only angle that reads clearly as "paper dart", not a wedge.
-            # Scale 1.0 keeps the plane at ~12% of frame height at the chosen
-            # camera distance of 10 units.
+            # Medium tracking shot: plane arcs LEFT→RIGHT across the frame
+            # at MID-ALTITUDE (Z=4.5-5.5): above the streetlamp heads (~3m)
+            # and below the rooftops (~8m). This "clear-air corridor" was
+            # unreachable at street level (merged with lamps v7-v13) and at
+            # sky level (merged with rooftops v3-v6). The horizontal arc is
+            # ~6 units wide so the plane clearly crosses the frame rather
+            # than hovering in place.
             keyframes=[
-                # STREET LEVEL: plane glides down the avenue a metre above
-                # the wet asphalt, nose pointing +Y. At this altitude the
-                # plane reads against the ground and wet reflections instead
-                # of merging with building rooftops, and the camera gets
-                # avenue perspective leading the eye down the street.
-                ObjectKeyframe(t=0.0, loc=(-0.4, 2.0, 1.4),
-                               rot_euler=(0.05, 0.15, 0.0),
+                ObjectKeyframe(t=0.0, loc=(-3.0, 3.0, 4.5),
+                               rot_euler=(0.08, 0.18, 0.0),
                                scale=(1.3, 1.3, 1.3)),
-                ObjectKeyframe(t=duration * 0.5, loc=(0.0, 5.0, 1.6),
+                ObjectKeyframe(t=duration * 0.5, loc=(0.0, 6.0, 5.0),
                                rot_euler=(0.05, 0.0, 0.0),
                                scale=(1.3, 1.3, 1.3)),
-                ObjectKeyframe(t=duration, loc=(0.4, 8.0, 1.8),
-                               rot_euler=(0.05, -0.15, 0.0),
+                ObjectKeyframe(t=duration, loc=(3.0, 9.0, 5.5),
+                               rot_euler=(0.02, -0.18, 0.0),
                                scale=(1.3, 1.3, 1.3)),
             ],
         ),
@@ -505,17 +500,17 @@ def _tpl_paper_plane_city(**kw) -> SceneSpec:
         fps=kw.get("fps", 16),
         resolution=kw.get("resolution", (544, 960)),
         camera_track=[
-            # Street-level tracking: camera sits ~1m above street, 7m behind
-            # the plane, looking down the avenue through the plane at the
-            # city blocks ahead. The low angle makes the plane silhouette
-            # against the wet asphalt + distant building lights instead of
-            # merging with rooftops.
-            CameraKeyframe(t=0.0, loc=(0.0, -5.0, 2.2),
-                           target=(-0.4, 2.0, 1.4), fov=46.0),
-            CameraKeyframe(t=duration * 0.5, loc=(0.0, -2.0, 2.4),
-                           target=(0.0, 5.0, 1.6), fov=46.0),
-            CameraKeyframe(t=duration, loc=(0.0, 1.0, 2.6),
-                           target=(0.4, 8.0, 1.8), fov=46.0),
+            # Camera tracks the plane in its mid-altitude corridor from
+            # ~3m camera height (pedestrian eye-line). Looking UP slightly
+            # at the plane gives it sky backdrop and wet-asphalt reflection
+            # beneath — two scene elements that read "flying" rather than
+            # "street fixture".
+            CameraKeyframe(t=0.0, loc=(-2.0, -4.0, 3.0),
+                           target=(-3.0, 3.0, 4.5), fov=46.0),
+            CameraKeyframe(t=duration * 0.5, loc=(0.0, -1.0, 3.2),
+                           target=(0.0, 6.0, 5.0), fov=46.0),
+            CameraKeyframe(t=duration, loc=(2.0, 2.0, 3.4),
+                           target=(3.0, 9.0, 5.5), fov=46.0),
         ],
         objects=objects,
         lights=[
@@ -543,6 +538,96 @@ def _tpl_paper_plane_city(**kw) -> SceneSpec:
         dof_focus_target="plane",
         # AgX Punchy pushes shadows deeper and lifts neon saturation — the
         # exact mood shift needed for rainy-dusk; free vs. Base Contrast.
+        look="AgX - Punchy",
+    )
+
+
+def _tpl_paper_plane_sky(**kw) -> SceneSpec:
+    """Paper plane gliding across a cloudy sunset sky — no architecture.
+
+    The deliberate contrast to paper_plane_city: nothing in the scene for
+    SDXL to re-interpret the plane silhouette as. Sky background only, with
+    a soft cloud layer and low warm sun as the only environment cues. The
+    hero plane has freedom to just read as "a paper plane in flight"."""
+    duration = kw.get("duration", 3.0)
+    objects = [
+        # Paper plane — arcs L→R across the sky, catching warm sunset on top
+        # surface. Scale 1.6 so it's a bigger silhouette against the sky
+        # (no architecture to compete with means we can let it fill more
+        # frame without reading as pasted).
+        SceneObject(
+            name="plane",
+            template="paper_plane",
+            material="paper_white",
+            hero=True,
+            keyframes=[
+                ObjectKeyframe(t=0.0, loc=(-4.0, 2.0, 5.0),
+                               rot_euler=(0.08, 0.22, 0.0),
+                               scale=(1.6, 1.6, 1.6)),
+                ObjectKeyframe(t=duration * 0.5, loc=(0.0, 4.5, 5.6),
+                               rot_euler=(0.04, 0.0, 0.0),
+                               scale=(1.6, 1.6, 1.6)),
+                ObjectKeyframe(t=duration, loc=(4.0, 7.0, 6.2),
+                               rot_euler=(0.0, -0.22, 0.0),
+                               scale=(1.6, 1.6, 1.6)),
+            ],
+        ),
+        # Low cloud bank below the plane's flight path — gives depth cue
+        # and a sense of altitude without putting anything in front of the
+        # plane. Mist-volume template renders as a soft fluffy cloud layer.
+        SceneObject(
+            name="cloud_bank",
+            template="mist_volume",
+            material="mist_volume",
+            keyframes=[ObjectKeyframe(t=0.0, loc=(0, 6, 1.5),
+                                       scale=(2.5, 3.0, 0.4))],
+        ),
+    ]
+    return SceneSpec(
+        duration=duration,
+        fps=kw.get("fps", 16),
+        resolution=kw.get("resolution", (544, 960)),
+        camera_track=[
+            # Camera tracks the plane with sky-only backdrop. Low camera,
+            # pointing up and slightly ahead, so the plane silhouettes
+            # against sky — never against clouds, never against anything
+            # architectural.
+            CameraKeyframe(t=0.0, loc=(-2.0, -3.0, 3.5),
+                           target=(-4.0, 2.0, 5.0), fov=50.0),
+            CameraKeyframe(t=duration * 0.5, loc=(0.0, -1.0, 3.8),
+                           target=(0.0, 4.5, 5.6), fov=50.0),
+            CameraKeyframe(t=duration, loc=(2.0, 1.0, 4.1),
+                           target=(4.0, 7.0, 6.2), fov=50.0),
+        ],
+        lights=[
+            # Strong warm sun — v17 showed sun energy 4.5 wasn't enough to
+            # rim-light the hero plane; this is tuned for AgX Punchy which
+            # crushes shadows hard.
+            Light(kind="sun", loc=(8, 4, 3), rot_euler=(1.2, 0.0, -1.0),
+                  energy=10.0, color=(1.0, 0.72, 0.42)),
+            # Big bright sky-dome fill: the plane's shadow side gets lifted
+            # by this; v17 at 180 produced an invisible plane.
+            Light(kind="area", loc=(0, 0, 20),
+                  rot_euler=(0, 0, 0),
+                  energy=900.0, size=25.0, color=(0.60, 0.75, 1.0)),
+        ],
+        # Nishita dusk sky at strength 4.5 is bright enough to survive AgX
+        # Punchy without going to black (v17 used golden_hour at 1.8 which
+        # crushed to pure black). The same preset that makes the city
+        # template look lit.
+        sky="sky_dusk",
+        # Lighter world_color as fallback — if the sky dome is dark the
+        # world color leaks through and makes the sky read as "dusk sky",
+        # not "black void".
+        world_color=(0.25, 0.18, 0.12),
+        # Thin warm volume for atmospheric perspective.
+        world_volume_density=0.004,
+        world_volume_color=(0.95, 0.72, 0.52),
+        # Lift exposure by 1 stop — compensates for AgX Punchy's aggressive
+        # highlight roll-off so the sky actually reads as "sky" not "night".
+        exposure=1.0,
+        cycles_samples=kw.get("cycles_samples", 48),
+        dof_focus_target="plane",
         look="AgX - Punchy",
     )
 
@@ -629,19 +714,23 @@ def _tpl_forest_walk(**kw) -> SceneSpec:
                   rot_euler=(1.3, 0, 0.7),
                   energy=250.0, size=8.0, color=(1.0, 0.82, 0.55)),
         ],
-        # Flat warm-cool sky colour instead of Nishita — Nishita's brightness
-        # was fighting Filmic and coming out black after tone mapping.
-        sky="color",
+        # Nishita golden-hour sky: the only way to get a real scattered sky
+        # dome that reads as "outdoor light" after AgX. The strong sun above
+        # is tuned to cut through the warm volume as visible shafts.
+        sky="sky_golden_hour",
         world_color=(0.70, 0.82, 0.95),
-        # No world volume — even thin density was absorbing the sky light
-        # and reading as pitch black.
-        world_volume_density=0.0,
-        # Standard view transform preserves dynamic range as-is; Filmic was
-        # swallowing shadow detail. Zero exposure stops; the light energies
-        # above are tuned for Standard tone mapping.
-        view_transform="Standard",
+        # Thin warm volume: scatters the sun into visible god rays through
+        # the canopy gaps — the single biggest thing missing from v16's
+        # cartoon look. Density low enough that shadows don't go muddy.
+        world_volume_density=0.015,
+        world_volume_color=(1.0, 0.82, 0.55),
+        # AgX Punchy: matches the city template, pulls shadows deeper and
+        # saturates the warm backlight so the forest reads as "cinematic
+        # golden hour" instead of "daylight render".
+        view_transform="AgX",
+        look="AgX - Punchy",
         exposure=0.0,
-        cycles_samples=kw.get("cycles_samples", 48),
+        cycles_samples=kw.get("cycles_samples", 56),
     )
 
 
@@ -1918,6 +2007,10 @@ TEMPLATES: Dict[str, Dict] = {
     "paper_plane_city": {
         "factory": _tpl_paper_plane_city,
         "description": "Paper plane gliding over a rainy neon city at dusk.",
+    },
+    "paper_plane_sky": {
+        "factory": _tpl_paper_plane_sky,
+        "description": "Paper plane gliding across a cloudy sunset sky (no architecture).",
     },
     "story_desk_launch": {
         "factory": _story_desk_launch,

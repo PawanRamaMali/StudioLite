@@ -207,3 +207,42 @@ def test_running_mean_add_stays_unit_length():
     cent2, cnt2 = _faces.running_mean_add(cent, cnt, v2)
     assert cnt2 == 2
     assert abs(float(np.linalg.norm(cent2)) - 1.0) < 1e-5
+
+
+def _named_person(store: LibraryStore, seed: int, name: str) -> None:
+    v = _mkvec(seed)
+    ids = _seed_video_and_faces(store, [v, v + 0.001, v + 0.002])
+    _people.assign_or_cluster(store, ids)
+    pid = next(p["id"] for p in _people.list_persons(store) if p["name"] is None)
+    _people.rename_person(store, pid, name)
+
+
+def test_recluster_keeps_persons_when_clustering_fails(monkeypatch):
+    """The wipe must not happen before clustering succeeds - the store
+    autocommits, so an early wipe lost every person and name for good."""
+    pytest.importorskip("sklearn")
+    import sklearn.cluster
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        store = LibraryStore(os.path.join(tmp, "lib.sqlite3"))
+        _named_person(store, 10, "Mom")
+        _named_person(store, 11, "Dad")
+
+        class _Boom:
+            def __init__(self, *a, **kw): pass
+            def fit_predict(self, X): raise RuntimeError("dbscan blew up")
+        monkeypatch.setattr(sklearn.cluster, "DBSCAN", _Boom)
+
+        res = _people.recluster_all(store)
+        assert res["persons_after"] == res["persons_before"] == 2
+        assert sorted(p["name"] for p in _people.list_persons(store)) == ["Dad", "Mom"]
+
+
+def test_recluster_rebuilds_and_carries_names():
+    pytest.importorskip("sklearn")
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        store = LibraryStore(os.path.join(tmp, "lib.sqlite3"))
+        _named_person(store, 20, "Mom")
+        _named_person(store, 21, "Dad")
+        res = _people.recluster_all(store)
+        assert res == {"persons_before": 2, "persons_after": 2, "faces": 6, "kept_names": 2}
+        assert sorted(p["name"] for p in _people.list_persons(store)) == ["Dad", "Mom"]

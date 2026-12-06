@@ -201,9 +201,12 @@ def recluster_all(store: LibraryStore) -> Dict[str, int]:
                 if r["name"]:
                     old_names[int(r["id"])] = str(r["name"])
 
-            # Wipe. Keep face rows + their embeddings.
-            c.execute("UPDATE face_detections SET person_id=NULL")
-            c.execute("DELETE FROM persons")
+            # Nothing is written until clustering has succeeded: the
+            # connection autocommits, so wiping first would lose every
+            # person (and name) whenever DBSCAN can't run.
+            unchanged = {"persons_before": persons_before,
+                         "persons_after": persons_before,
+                         "kept_names": len(old_names)}
 
             # Full DBSCAN run — pull every face embedding.
             face_rows = c.execute(
@@ -217,8 +220,7 @@ def recluster_all(store: LibraryStore) -> Dict[str, int]:
                 face_ids.append(int(r["id"]))
                 vecs.append(v)
             if len(vecs) < _DBSCAN_MIN:
-                return {"persons_before": persons_before, "persons_after": 0,
-                        "faces": len(vecs), "kept_names": 0}
+                return {**unchanged, "faces": len(vecs)}
 
             try:
                 from sklearn.cluster import DBSCAN
@@ -227,49 +229,66 @@ def recluster_all(store: LibraryStore) -> Dict[str, int]:
                                 metric="cosine").fit_predict(X)
             except Exception as e:
                 logger.warning("recluster_all failed: %s", e)
-                return {"persons_before": persons_before, "persons_after": 0,
-                        "faces": len(vecs), "kept_names": 0}
+                return {**unchanged, "faces": len(vecs)}
 
             by_label: Dict[int, List[int]] = {}
             for i, lb in enumerate(labels):
                 if lb < 0: continue
                 by_label.setdefault(int(lb), []).append(i)
 
-            # Create a person per cluster. Give it the name from the
-            # majority of its member faces' PREVIOUS person_id if any.
-            kept_names = 0
-            persons_after = 0
-            for lb, idxs in by_label.items():
-                cent, cnt = None, 0
-                member_fids: List[int] = []
-                vote: Dict[int, int] = {}  # old_person_id -> count
-                for i in idxs:
-                    emb = vecs[i]
-                    cent, cnt = running_mean_add(cent, cnt, emb)
-                    fid = face_ids[i]
-                    member_fids.append(fid)
-                    old_pid = old_map.get(fid)
-                    if old_pid is not None:
-                        vote[old_pid] = vote.get(old_pid, 0) + 1
-                picked_name = None
-                if vote:
-                    winner_old = max(vote, key=lambda k: vote[k])
-                    picked_name = old_names.get(winner_old)
-                cur = c.execute(
-                    "INSERT INTO persons(name, centroid, face_count, cover_face_id, "
-                    "created_at, updated_at) VALUES(?,?,?,?,?,?)",
-                    (picked_name, _vec_to_blob(cent), cnt, member_fids[0],
-                     _time.time(), _time.time()),
-                )
-                pid = int(cur.lastrowid or 0)
-                c.executemany(
-                    "UPDATE face_detections SET person_id=? WHERE id=?",
-                    [(pid, fid) for fid in member_fids],
-                )
-                persons_after += 1
-                if picked_name: kept_names += 1
+            # Swap the taxonomy in one transaction so a failure part-way
+            # leaves the old persons intact. Keep face rows + embeddings.
+            c.execute("BEGIN")
+            try:
+                c.execute("UPDATE face_detections SET person_id=NULL")
+                c.execute("DELETE FROM persons")
+                kept_names, persons_after = _insert_clusters(
+                    c, by_label, vecs, face_ids, old_map, old_names, _time.time())
+                c.execute("COMMIT")
+            except Exception:
+                c.execute("ROLLBACK")
+                raise
             return {"persons_before": persons_before, "persons_after": persons_after,
                     "faces": len(vecs), "kept_names": kept_names}
+
+
+def _insert_clusters(c, by_label: Dict[int, List[int]], vecs: List[np.ndarray],
+                     face_ids: List[int], old_map: Dict[int, int],
+                     old_names: Dict[int, str], now: float) -> Tuple[int, int]:
+    """Create a person per cluster. Give it the name from the majority of
+    its member faces' PREVIOUS person_id if any. Returns (kept_names,
+    persons_after)."""
+    kept_names = 0
+    persons_after = 0
+    for lb, idxs in by_label.items():
+        cent, cnt = None, 0
+        member_fids: List[int] = []
+        vote: Dict[int, int] = {}  # old_person_id -> count
+        for i in idxs:
+            emb = vecs[i]
+            cent, cnt = running_mean_add(cent, cnt, emb)
+            fid = face_ids[i]
+            member_fids.append(fid)
+            old_pid = old_map.get(fid)
+            if old_pid is not None:
+                vote[old_pid] = vote.get(old_pid, 0) + 1
+        picked_name = None
+        if vote:
+            winner_old = max(vote, key=lambda k: vote[k])
+            picked_name = old_names.get(winner_old)
+        cur = c.execute(
+            "INSERT INTO persons(name, centroid, face_count, cover_face_id, "
+            "created_at, updated_at) VALUES(?,?,?,?,?,?)",
+            (picked_name, _vec_to_blob(cent), cnt, member_fids[0], now, now),
+        )
+        pid = int(cur.lastrowid or 0)
+        c.executemany(
+            "UPDATE face_detections SET person_id=? WHERE id=?",
+            [(pid, fid) for fid in member_fids],
+        )
+        persons_after += 1
+        if picked_name: kept_names += 1
+    return kept_names, persons_after
 
 
 # ---------------------------------------------------------------------------

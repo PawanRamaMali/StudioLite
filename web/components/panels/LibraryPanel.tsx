@@ -1949,7 +1949,6 @@ function PeopleView({ onError }: { onError: (s: string) => void }) {
     }
   }, [onError]);
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     loadAll();
   }, [loadAll]);
 

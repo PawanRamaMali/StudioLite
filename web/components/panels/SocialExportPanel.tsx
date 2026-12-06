@@ -121,7 +121,7 @@ export default function SocialExportPanel() {
       <p className="text-sm text-zinc-400 -mt-4">
         Reshape a finished video for Reels, Shorts, TikTok, or feed posts. Handles
         aspect, duration cap, loudness normalization, optional burned captions,
-        and H.264 under the platform's bitrate ceiling.
+        and H.264 under the platform&apos;s bitrate ceiling.
       </p>
 
       {/* Upload */}

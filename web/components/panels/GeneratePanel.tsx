@@ -59,8 +59,33 @@ const ENGINES = [
   { id: "cogvideox", name: "CogVideoX", model: "2b", badge: "Versatile", desc: "Good quality, versatile" },
 ];
 
+const PRESET_KEY = "studiolite:apply-preset";
+
+// The initial prompt, with any preset handed off from the Prompt Templates
+// panel already folded in. Appending rather than replacing lets a user layer
+// a style preset onto one of the sample prompts without losing their words.
+//
+// Read here, as lazy initial state, rather than in a mount effect: setting
+// state from an effect body renders the panel twice and makes the prompt box
+// visibly rewrite itself. Panels only ever mount client-side (page.tsx gates
+// them behind `ready`, which flips post-mount), so there is no server render
+// for this read to disagree with. It only reads - the handoff is cleared in
+// an effect - so a StrictMode double-invoke returns the same string twice.
+function initialPrompt(): string {
+  const base = SAMPLE_PROMPTS[0].prompt;
+  try {
+    const raw = sessionStorage.getItem(PRESET_KEY);
+    if (!raw) return base;
+    const parsed = JSON.parse(raw) as { positive_prompt?: string };
+    if (!parsed.positive_prompt) return base;
+    return base.trim() ? `${base.trim()}, ${parsed.positive_prompt}` : parsed.positive_prompt;
+  } catch {
+    return base;  // storage denied, no preset carry-over
+  }
+}
+
 export default function GeneratePanel() {
-  const [prompt, setPrompt] = useState(SAMPLE_PROMPTS[0].prompt);
+  const [prompt, setPrompt] = useState(initialPrompt);
   const [engine, setEngine] = useState("wan");
   const [style, setStyle] = useState("none");
   const [camera, setCamera] = useState("static");
@@ -80,21 +105,11 @@ export default function GeneratePanel() {
 
   useEffect(() => {
     getSystemStatus().then(setSysStatus).catch(() => setSysStatus(null));
-    // Read a preset handed off from the Prompt Templates panel. Appending
-    // rather than replacing lets a user layer a style preset onto one of
-    // the sample prompts without losing their words.
-    try {
-      const raw = sessionStorage.getItem("studiolite:apply-preset");
-      if (raw) {
-        sessionStorage.removeItem("studiolite:apply-preset");
-        const parsed = JSON.parse(raw) as { positive_prompt?: string };
-        if (parsed.positive_prompt) {
-          setPrompt((p) => p.trim()
-            ? `${p.trim()}, ${parsed.positive_prompt}`
-            : parsed.positive_prompt!);
-        }
-      }
-    } catch { /* storage denied, no preset carry-over */ }
+    // The preset was consumed into the initial prompt above. Clear the
+    // handoff so returning to this panel later doesn't apply it again.
+    // Writing to an external store is what an effect is for; no setState.
+    try { sessionStorage.removeItem(PRESET_KEY); }
+    catch { /* storage denied, nothing to clear */ }
     return () => { if (pollRef.current) clearInterval(pollRef.current); };
   }, []);
 

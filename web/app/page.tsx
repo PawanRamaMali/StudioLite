@@ -88,7 +88,6 @@ export default function Home() {
     }
     // eslint-disable-next-line react-hooks/set-state-in-effect
     if (initialTab) setActiveTab(initialTab);
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     setReady(true);
   }, []);
 

@@ -177,7 +177,7 @@ export default function GifPanel() {
                 />
                 <p className="text-[11px] text-zinc-500 mt-1">
                   12-15 fps is the sweet spot - above 24 fps the file doubles
-                  for a difference most viewers won't notice.
+                  for a difference most viewers won&apos;t notice.
                 </p>
               </div>
               <div>

@@ -35,6 +35,11 @@ imagehash>=4.3.0
 # Library clustering (KMeans scenes, DBSCAN face grouping)
 scikit-learn>=1.3.0
 
+# Weight downloads. hf_download.py wraps it and eight modules import it
+# directly; it has only ever resolved because diffusers/transformers happen
+# to pull it in. Declared so it survives an install without them.
+huggingface_hub>=0.20.0
+
 # LLM-driven post-processing of transcripts (Restructure with LLM)
 python-docx>=1.0.0
 reportlab>=4.0.0

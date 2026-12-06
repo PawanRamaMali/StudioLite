@@ -107,3 +107,18 @@ def test_downstream_of_producer_covers_expected_span(tmp_path):
     assert st.stage_status["producer"] == "done"
     for k in down:
         assert st.stage_status[k] == "stale", f"{k} should be stale"
+
+
+def test_state_written_before_a_stage_existed_loads_it_as_pending(tmp_path):
+    """Projects created before a stage was added (e.g. sound_design) have no
+    entry for it in state.json; it must load as pending, not be missing."""
+    p = _make_project(tmp_path)
+    p.set_stage_status("mixer", "done")
+    state = json.loads(open(p.state_path, encoding="utf-8").read())
+    del state["stage_status"]["sound_design"]
+    with open(p.state_path, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    st = Project.load(str(tmp_path), p.project_id).state.stage_status
+    assert st["sound_design"] == "pending"
+    assert st["mixer"] == "done"  # stored values still win
+    assert set(st) == set(stages.STAGE_KEYS)

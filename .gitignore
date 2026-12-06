@@ -43,3 +43,7 @@ third_party/
 dist/
 .production
 .setup-incomplete
+
+# Inherited Android-planning notes, staged here while bootstrapping the
+# companion app. They live tracked in the studiolite-android repo now.
+docs/context/

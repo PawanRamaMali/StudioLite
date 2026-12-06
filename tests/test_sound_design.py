@@ -210,3 +210,61 @@ def test_mixer_picks_up_sound_design_cues_without_running_ffmpeg(tmp_path: Path)
     }], captured.get("sfx")
     assert result["has_sfx"] is True
     assert result["sfx_cues"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Mixer filter graph wiring. ffmpeg labels are single-use: a label consumed
+# twice or produced and never consumed makes the whole mux fail. Checked on
+# the generated command so it runs without ffmpeg.
+# ---------------------------------------------------------------------------
+
+def _mixer_filter_graph(**kwargs) -> str:
+    import subprocess
+    from filmmaker import agents
+
+    captured: Dict[str, List[str]] = {}
+
+    def fake_run(cmd, *a, **kw):
+        captured["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with patch.object(agents.subprocess, "run", side_effect=fake_run):
+        agents._run_mixer_ffmpeg(silent_video="v.mp4", out_path="out.mp4",
+                                 duration_sec=10.0, **kwargs)
+    cmd = captured["cmd"]
+    return cmd[cmd.index("-filter_complex") + 1]
+
+
+def _label_uses(graph: str):
+    import re
+    consumed: Dict[str, int] = {}
+    produced: Dict[str, int] = {}
+    for chain in graph.split(";"):
+        head = re.match(r"^((?:\[[^\]]+\])*)", chain).group(1)
+        tail = re.search(r"((?:\[[^\]]+\])*)$", chain).group(1)
+        for lbl in re.findall(r"\[([^\]]+)\]", head):
+            if ":" not in lbl:  # "[3:a]" is an input stream, not a label
+                consumed[lbl] = consumed.get(lbl, 0) + 1
+        for lbl in re.findall(r"\[([^\]]+)\]", tail):
+            produced[lbl] = produced.get(lbl, 0) + 1
+    return consumed, produced
+
+
+@pytest.mark.parametrize("score", [None, "score.wav"])
+@pytest.mark.parametrize("ambient", [None, "amb.wav"])
+@pytest.mark.parametrize("n_dialogue", [0, 1, 2])
+@pytest.mark.parametrize("n_sfx", [0, 1, 2])
+def test_mixer_filter_graph_uses_every_label_exactly_once(score, ambient, n_dialogue, n_sfx):
+    if not (score or ambient or n_dialogue or n_sfx):
+        pytest.skip("nothing to mix")
+    graph = _mixer_filter_graph(
+        score=score, ambient=ambient,
+        dialogue=[{"wav": f"d{i}.wav", "delay_ms": 100 * i} for i in range(n_dialogue)],
+        sfx=[{"wav": f"s{i}.wav", "delay_ms": 500, "gain_db": -6} for i in range(n_sfx)],
+    )
+    consumed, produced = _label_uses(graph)
+    assert all(n == 1 for n in produced.values()), produced
+    assert all(n == 1 for n in consumed.values()), consumed
+    # Everything produced is consumed, except the final [audio] (mapped out).
+    assert set(produced) - {"audio"} == set(consumed), (produced, consumed)
+    assert "audio" in produced

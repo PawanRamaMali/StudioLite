@@ -188,8 +188,8 @@ def generate_neural_render(
     - 90-100: ffmpeg encode
     """
     # Lazy imports: these modules pull in heavy deps (torch, diffusers).
+    # imagegen is deferred further, down to the one place it is used.
     import blender_renderer as br
-    import imagegen
 
     spec = br.SceneSpec.from_dict(scene_spec)
     work_dir = work_dir or os.path.join(OUTPUT_DIR, f"neural_render_{os.getpid()}_work")
@@ -223,7 +223,15 @@ def generate_neural_render(
         if progress_callback:
             progress_callback(30 + int(i / max(n, 1) * 60), 100, f"Refine: {msg}")
 
-    refiner = _refiner or imagegen.neural_refine_chunk
+    if _refiner is None:
+        # Only the default refiner needs imagegen, and imagegen imports
+        # torch at module load. A caller that injects its own refiner (the
+        # tests, and any alternate impl) must not be made to install the
+        # whole inference stack to get here.
+        import imagegen
+        refiner = imagegen.neural_refine_chunk
+    else:
+        refiner = _refiner
     refined_imgs = refiner(
         frame_dicts,
         prompt=prompt,

@@ -1,7 +1,9 @@
 """Unit tests for imagegen's Neural 3D Render additions.
 
 All weight-loading is monkeypatched so these run without a GPU and without
-downloading ControlNet weights."""
+downloading ControlNet weights. Torch itself still has to be installed:
+imagegen imports it at module load, and neural_refine_frame/_chunk build a
+torch.Generator whenever a seed is given."""
 from __future__ import annotations
 
 import io
@@ -12,7 +14,13 @@ import numpy as np
 import pytest
 from PIL import Image
 
-import imagegen as ig
+# Without this, importing imagegen raises and pytest aborts collection for
+# the WHOLE suite rather than skipping this one file. CI installs a slim
+# dep set with no torch by design, so these tests are skipped there and
+# are only proven on a developer machine with the inference stack.
+pytest.importorskip("torch", reason="imagegen needs the torch inference stack")
+
+import imagegen as ig  # noqa: E402  (must follow the torch guard)
 
 
 # ---------------------------------------------------------------------------
